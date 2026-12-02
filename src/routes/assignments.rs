@@ -206,14 +206,19 @@ pub async fn refresh_status(db: &mut PgConnection, id: Uuid) -> sqlx::Result<()>
 
 #[derive(Deserialize, ToSchema)]
 pub struct Assign {
+    #[serde(default)]
     pub student_ids: Vec<Uuid>,
+    /// Groups whose members get it too: those not paused right now.
+    #[serde(default)]
+    pub group_ids: Vec<Uuid>,
     pub due_on: Option<NaiveDate>,
     /// e.g. "before Thursday's lesson".
     pub note: Option<String>,
 }
 
-/// Assign an exercise to students.
+/// Assign an exercise to students or groups.
 ///
+/// A group's members who are not paused right now each get their own assignment; students who join later don't.
 /// Students who already have it keep their assignment (and its due date and note). Returns one assignment per
 /// student.
 #[utoipa::path(
@@ -228,12 +233,17 @@ pub async fn assign(
     Json(body): Json<Assign>,
 ) -> ApiResult<(StatusCode, Json<Vec<Assignment>>)> {
     principal.require_teacher()?;
-    if body.student_ids.is_empty() {
-        return Err(ApiError::bad_request("student_ids is empty"));
+    if body.student_ids.is_empty() && body.group_ids.is_empty() {
+        return Err(ApiError::bad_request("choose students (student_ids) or groups (group_ids)"));
     }
     let exercise = exercises::load_row(&state, &principal, &id).await?;
     let mut tx = state.db.begin().await?;
-    let ids = insert(&mut tx, &principal, exercise.id, &body.student_ids, body.due_on, non_blank(body.note)).await?;
+    let from_groups = super::groups::active_members(&mut tx, &body.group_ids).await?;
+    let students = super::groups::merge(body.student_ids, from_groups);
+    if students.is_empty() {
+        return Err(ApiError::bad_request("everyone in these groups is paused; nobody to assign it to"));
+    }
+    let ids = insert(&mut tx, &principal, exercise.id, &students, body.due_on, non_blank(body.note)).await?;
     tx.commit().await?;
     let tree = Tree::load(&state.db).await?;
     let mut out = Vec::with_capacity(ids.len());

@@ -211,6 +211,9 @@ pub struct CreateExercise {
     /// Teachers: student ids to assign it to right away. A student's own exercise is always assigned to them.
     #[serde(default)]
     pub assign_to: Vec<Uuid>,
+    /// Teachers: groups whose members (not paused) get it right away.
+    #[serde(default)]
+    pub assign_to_groups: Vec<Uuid>,
     /// For the assignments made with `assign_to`.
     pub due_on: Option<NaiveDate>,
     /// For the assignments made with `assign_to`, e.g. "before Thursday's lesson".
@@ -311,7 +314,9 @@ pub async fn create(
 ) -> ApiResult<(StatusCode, Json<Exercise>)> {
     let students = match principal.is_teacher() {
         true => body.assign_to.clone(),
-        false if body.assign_to.iter().all(|&s| s == principal.id) => vec![principal.id],
+        false if body.assign_to.iter().all(|&s| s == principal.id) && body.assign_to_groups.is_empty() => {
+            vec![principal.id]
+        }
         false => return Err(ApiError::forbidden("students can only assign exercises to themselves")),
     };
     let tree = Tree::load(&state.db).await?;
@@ -332,6 +337,8 @@ pub async fn create(
     let id = Uuid::now_v7();
     let mut tx = state.db.begin().await?;
     fields.save(&mut tx, id, Some(principal.id), &principal).await?;
+    let from_groups = super::groups::active_members(&mut tx, &body.assign_to_groups).await?;
+    let students = super::groups::merge(students, from_groups);
     assignments::insert(&mut tx, &principal, id, &students, body.due_on, non_blank(body.note)).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(load_row(&state, &principal, &id.to_string()).await?.into_api(&tree))))

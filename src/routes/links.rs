@@ -285,6 +285,9 @@ pub struct CreateLink {
     /// For `selected_students`: who sees it.
     #[serde(default)]
     pub student_ids: Vec<Uuid>,
+    /// For `selected_students`: groups whose members (not paused now) see it too.
+    #[serde(default)]
+    pub group_ids: Vec<Uuid>,
 }
 
 /// Share a link.
@@ -308,7 +311,8 @@ pub async fn create(
     let category_id = non_blank(body.category).map(|c| tree.resolve(&c).map(|r| r.id)).transpose()?;
     let (level, level_max) = levels(body.level, body.level_max)?;
     let audience = body.audience.unwrap_or(Audience::Teachers);
-    let students = audience_students(&state, audience, body.student_ids).await?;
+    let from_groups = super::groups::active_members(&mut *state.db.acquire().await?, &body.group_ids).await?;
+    let students = audience_students(&state, audience, super::groups::merge(body.student_ids, from_groups)).await?;
     already_shared(&state, &url_key, None, &tree).await?;
     let id = Uuid::now_v7();
     let mut tx = state.db.begin().await?;
@@ -361,6 +365,9 @@ pub struct UpdateLink {
     pub audience: Option<Audience>,
     /// For `selected_students`: replaces who sees it.
     pub student_ids: Option<Vec<Uuid>>,
+    /// For `selected_students`: adds the members of these groups who are not paused now.
+    #[serde(default)]
+    pub group_ids: Vec<Uuid>,
 }
 
 /// Update a link.
@@ -397,8 +404,9 @@ pub async fn update(
     let audience = body.audience.unwrap_or(current.audience);
     let mut current_students: Vec<Uuid> = current.students.iter().map(|s| s.id).collect();
     current_students.sort();
-    let students =
-        audience_students(&state, audience, body.student_ids.unwrap_or_else(|| current_students.clone())).await?;
+    let from_groups = super::groups::active_members(&mut *state.db.acquire().await?, &body.group_ids).await?;
+    let chosen = super::groups::merge(body.student_ids.unwrap_or_else(|| current_students.clone()), from_groups);
+    let students = audience_students(&state, audience, chosen).await?;
     let mut tx = state.db.begin().await?;
     sqlx::query(
         "UPDATE links SET url = $2, url_key = $3, title = $4, description = $5, category_id = $6, level = $7,

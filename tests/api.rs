@@ -862,3 +862,89 @@ async fn teachers_share_links(db: PgPool) {
         ["link.deleted", "link.updated", "link.updated", "link.created", "link.created", "link.created"]
     );
 }
+
+#[sqlx::test]
+async fn groups_share_with_active_members(db: PgPool) {
+    let app = TestApp::new(db);
+    let teacher = app.teacher().await;
+    app.categories(&teacher).await;
+    let (ola_id, ola) = app.student(&teacher, "ola@example.com", json!({ "name": "Ola" })).await;
+    let (piotr_id, _) = app.student(&teacher, "piotr@example.com", json!({ "name": "Piotr" })).await;
+    let (kasia_id, kasia) = app.student(&teacher, "kasia@example.com", json!({ "name": "Kasia" })).await;
+    let names = |v: &Value| {
+        v["members"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
+    };
+
+    let (s, group) = app
+        .post("/v1/groups", &teacher, json!({ "name": "Tuesday B2", "level": "B2", "student_ids": [ola_id, piotr_id] }))
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{group}");
+    assert_eq!((names(&group), group["active"].as_i64()), (vec!["Ola".to_owned(), "Piotr".to_owned()], Some(2)));
+    let gid = group["id"].as_str().unwrap().to_owned();
+    let (s, _) = app.post("/v1/groups", &teacher, json!({ "name": "tuesday b2" })).await;
+    assert_eq!(s, StatusCode::CONFLICT, "names are unique, ignoring case");
+    let (s, _) = app.get("/v1/groups", &ola).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Kasia joins; Piotr is on holiday until further notice, Kasia for two weeks.
+    let (_, group) =
+        app.post(&format!("/v1/groups/{gid}/members"), &teacher, json!({ "student_ids": [kasia_id, ola_id] })).await;
+    assert_eq!(names(&group).len(), 3, "Ola, already in, isn't added twice");
+    let member = |id: &str| format!("/v1/groups/{gid}/members/{id}");
+    let (s, _) = app.patch(&member(&piotr_id), &teacher, json!({ "paused": true })).await;
+    assert_eq!(s, StatusCode::OK);
+    let in_two_weeks = (chrono::Utc::now().date_naive() + chrono::TimeDelta::days(14)).to_string();
+    let (_, group) =
+        app.patch(&member(&kasia_id), &teacher, json!({ "paused": true, "paused_until": in_two_weeks })).await;
+    assert_eq!(group["active"], 1);
+    assert_eq!(group["members"][0]["paused_until"], in_two_weeks, "Kasia comes first by name");
+    let (s, _) = app.patch(&member(&kasia_id), &teacher, json!({ "paused": true, "paused_until": "2020-01-01" })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "a pause can't end in the past");
+
+    // Assigning to the group reaches only the active member.
+    let (s, exercise) = app.post("/v1/exercises", &teacher, exercise_body(&[])).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let eid = exercise["id"].as_str().unwrap();
+    let (s, made) =
+        app.post(&format!("/v1/exercises/{eid}/assignments"), &teacher, json!({ "group_ids": [gid] })).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let students: Vec<&str> = made.as_array().unwrap().iter().map(|a| a["student"]["name"].as_str().unwrap()).collect();
+    assert_eq!(students, ["Ola"]);
+    let (_, kasias) = app.get("/v1/assignments", &kasia).await;
+    assert_eq!(kasias["items"], json!([]), "paused students get nothing");
+
+    // Back from holiday: Piotr gets the next one; a pause whose end date has passed ends by itself.
+    app.patch(&member(&piotr_id), &teacher, json!({ "paused": false })).await;
+    sqlx::query("UPDATE group_members SET paused_until = current_date - 1 WHERE student_id = $1")
+        .bind(Uuid::parse_str(&kasia_id).unwrap())
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let (_, group) = app.get(&format!("/v1/groups/{gid}"), &teacher).await;
+    assert_eq!((group["active"].as_i64(), &group["members"][0]["paused"]), (Some(3), &json!(false)));
+    let mut second = exercise_body(&[]);
+    second["slug"] = "mixed-c1-again".into();
+    second["assign_to_groups"] = json!([gid]);
+    let (s, _) = app.post("/v1/exercises", &teacher, second).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (_, all) = app.get("/v1/assignments", &teacher).await;
+    assert_eq!(all["items"].as_array().unwrap().len(), 4, "1 from the first exercise, 3 from the second");
+
+    // Links shared with a group reach its active members.
+    let (s, link) = app
+        .post("/v1/links", &teacher, json!({ "url": "https://example.org/x", "title": "For the group", "audience": "selected_students", "group_ids": [gid] }))
+        .await;
+    assert_eq!((s, link["students"].as_array().unwrap().len()), (StatusCode::CREATED, 3), "{link}");
+
+    // Students can be found by group; deleting the group keeps what they got.
+    let (_, olas) = app.get(&format!("/v1/groups?student={ola_id}"), &teacher).await;
+    assert_eq!(olas.as_array().unwrap().len(), 1);
+    let (s, _) = app.delete(&format!("/v1/groups/{gid}"), &teacher).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, theirs) = app.get("/v1/assignments", &ola).await;
+    assert_eq!(theirs["items"].as_array().unwrap().len(), 2);
+    let (_, events) = app.get(&format!("/v1/events?entity=group&student_id={piotr_id}"), &teacher).await;
+    let actions: Vec<&str> =
+        events["items"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+    assert_eq!(actions, ["group.member_resumed", "group.member_paused", "group.member_added"]);
+}

@@ -46,6 +46,7 @@ Rust · Axum · SQLx · Postgres 17 · a small distroless image. Same foundation
 | `GET/POST /v1/students` · `GET/PATCH/DELETE /v1/students/{id}` · `GET/POST /v1/students/{id}/keys` | Students (`{id}` may be `me`) |
 | `GET /v1/teachers` · `PUT /v1/users/{id}/role` | Teachers; making a student a teacher or back (teachers only; not your own role, not `TEACHER_EMAILS` teachers) |
 | `GET/POST /v1/links` · `PATCH/DELETE /v1/links/{id}` | Links teachers share: with a category and levels, for teachers only, all students or selected students; each page once. Students list the links shared with them |
+| `GET/POST /v1/groups` · `GET/PATCH/DELETE /v1/groups/{id}` · `POST /v1/groups/{id}/members` · `PATCH/DELETE /v1/groups/{id}/members/{student_id}` | Groups of students; pause a member (optionally until a date). Assignments (`group_ids`), new exercises (`assign_to_groups`) and links (`group_ids`) reach a group's members who aren't paused at that moment |
 | `GET /v1/students/{id}/context` · `…/progress` · `…/mistakes` | A student's learning history |
 | `GET/POST /v1/categories` · `GET/PATCH/DELETE /v1/categories/{id}` | The category tree (`{id}` or slug; `?format=tree\|flat`) |
 | `GET/POST /v1/exercises` · `GET/PATCH/DELETE /v1/exercises/{id}` · `POST /v1/exercises/import` | Exercises (`{id}` or slug); importing quiz files |

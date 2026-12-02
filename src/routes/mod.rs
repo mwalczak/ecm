@@ -4,6 +4,7 @@ mod auth;
 mod categories;
 mod events;
 mod exercises;
+mod groups;
 mod import;
 mod info;
 mod learning;
@@ -54,6 +55,7 @@ Agents: start with `GET /v1/students/{id}/context` (`me` for students) and read 
         (name = "me", description = "The caller and their keys"),
         (name = "students", description = "Students and their profiles. Students see and edit only themselves"),
         (name = "teachers", description = "Teachers, and making a student a teacher (or back). Teachers only"),
+        (name = "groups", description = "Groups of students. Sharing with a group reaches its members who are not paused. Teachers only"),
         (name = "links", description = "Web pages teachers share with each other, by section. Teachers only"),
         (name = "learning", description = "A student's progress and mistakes, and the context an agent needs to prepare the next lesson"),
         (name = "categories", description = "The teacher's tree of what there is to learn, described per CEFR level"),
@@ -89,6 +91,10 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(students::list_keys, students::create_key))
         .routes(routes!(teachers::list))
         .routes(routes!(teachers::set_role))
+        .routes(routes!(groups::list, groups::create))
+        .routes(routes!(groups::get, groups::update, groups::delete))
+        .routes(routes!(groups::add))
+        .routes(routes!(groups::update_member, groups::remove))
         .routes(routes!(links::list, links::create))
         .routes(routes!(links::update, links::delete))
         .routes(routes!(learning::context))

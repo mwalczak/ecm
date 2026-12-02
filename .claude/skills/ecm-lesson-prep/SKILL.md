@@ -111,7 +111,9 @@ Item rules:
 - `hint` is shown before answering; `explanation` and `l1_note` only after. Every item should have an explanation.
 - 8–12 items is a good exercise. Put a reading text or transcript in `passage`, audio or video in `media_url`.
 
-Teachers: `assign_to` assigns at once; or later `POST /v1/exercises/{id}/assignments {"student_ids": […]}`.
+Teachers: `assign_to` assigns at once (`assign_to_groups` for whole groups, see `GET /v1/groups`); or later
+`POST /v1/exercises/{id}/assignments {"student_ids": […], "group_ids": […]}`. A group reaches only its members
+who aren't paused (on holiday) right now.
 Students: the exercise is assigned to them automatically.
 
 **Acting for a student:** you see the answers because you wrote the exercise. Don't show them, the explanations or
