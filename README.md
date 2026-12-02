@@ -45,7 +45,7 @@ Rust · Axum · SQLx · Postgres 17 · a small distroless image. Same foundation
 | `GET /v1/me` · `GET/POST /v1/me/keys` · `DELETE /v1/keys/{id}` | The caller and their keys |
 | `GET/POST /v1/students` · `GET/PATCH/DELETE /v1/students/{id}` · `GET/POST /v1/students/{id}/keys` | Students (`{id}` may be `me`) |
 | `GET /v1/teachers` · `PUT /v1/users/{id}/role` | Teachers; making a student a teacher or back (teachers only; not your own role, not `TEACHER_EMAILS` teachers) |
-| `GET/POST /v1/links` · `PATCH/DELETE /v1/links/{id}` | Links teachers share with each other, by section; each page once (teachers only) |
+| `GET/POST /v1/links` · `PATCH/DELETE /v1/links/{id}` | Links teachers share: with a category and levels, for teachers only, all students or selected students; each page once. Students list the links shared with them |
 | `GET /v1/students/{id}/context` · `…/progress` · `…/mistakes` | A student's learning history |
 | `GET/POST /v1/categories` · `GET/PATCH/DELETE /v1/categories/{id}` | The category tree (`{id}` or slug; `?format=tree\|flat`) |
 | `GET/POST /v1/exercises` · `GET/PATCH/DELETE /v1/exercises/{id}` · `POST /v1/exercises/import` | Exercises (`{id}` or slug); importing quiz files |

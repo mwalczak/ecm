@@ -1,21 +1,39 @@
+use std::collections::HashMap;
+
 use axum::{extract::State, http::StatusCode};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, QueryBuilder};
+use sqlx::{PgConnection, Postgres, QueryBuilder};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
-use super::UserRef;
+use super::{
+    UserRef,
+    categories::{CategoryRef, Tree},
+};
 use crate::{
     AppState,
     auth::Principal,
     error::{ApiError, ApiResult, ErrorBody},
     events::{Diff, Event},
     extract::{Json, Path, Query},
-    models::non_blank,
+    models::{Level, double_option, non_blank},
 };
 
-/// A web page a teacher shared with the other teachers.
+/// Who sees a link besides teachers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, ToSchema)]
+#[sqlx(type_name = "link_audience", rename_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum Audience {
+    /// Only teachers.
+    Teachers,
+    /// Every student.
+    AllStudents,
+    /// Only the students in `students`.
+    SelectedStudents,
+}
+
+/// A web page teachers shared: with each other, with every student, or with some students.
 #[derive(Serialize, ToSchema)]
 pub struct Link {
     pub id: Uuid,
@@ -25,9 +43,14 @@ pub struct Link {
     pub title: String,
     /// What it is good for.
     pub description: Option<String>,
-    /// A group such as "Listening" or "Grammar websites".
-    #[schema(example = "Listening")]
-    pub section: String,
+    /// Where it belongs in the category tree; `null` for general links.
+    pub category: Option<CategoryRef>,
+    /// The level it suits, or the lower end of `level`–`level_max`; `null` for all levels.
+    pub level: Option<Level>,
+    pub level_max: Option<Level>,
+    pub audience: Audience,
+    /// For `selected_students`: who sees it. Teachers only; students get an empty list.
+    pub students: Vec<UserRef>,
     pub shared_by: Option<UserRef>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -39,31 +62,400 @@ struct LinkRow {
     url: String,
     title: String,
     description: Option<String>,
-    section: String,
+    category_id: Option<Uuid>,
+    level: Option<Level>,
+    level_max: Option<Level>,
+    audience: Audience,
     shared_by: Option<Uuid>,
     shared_by_name: Option<String>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
 
-impl From<LinkRow> for Link {
-    fn from(r: LinkRow) -> Self {
-        Link {
+const SELECT: &str = "SELECT l.id, l.url, l.title, l.description, l.category_id, l.level, l.level_max, l.audience,
+    l.shared_by, coalesce(u.name, u.email) AS shared_by_name, l.created_at, l.updated_at
+    FROM links l LEFT JOIN users u ON u.id = l.shared_by";
+
+/// Restricts to the links a student sees: shared with all students, or with them.
+fn visible_to(qb: &mut QueryBuilder<Postgres>, student: Uuid) {
+    qb.push(
+        " AND (l.audience = 'all_students' OR (l.audience = 'selected_students' AND EXISTS (
+            SELECT 1 FROM link_students ls WHERE ls.link_id = l.id AND ls.student_id = ",
+    )
+    .push_bind(student)
+    .push(")))");
+}
+
+/// Builds links from rows, adding who each is shared with for teachers (students don't see each other).
+async fn with_students(
+    state: &AppState,
+    principal: &Principal,
+    rows: Vec<LinkRow>,
+    tree: &Tree,
+) -> ApiResult<Vec<Link>> {
+    let mut by_link: HashMap<Uuid, Vec<UserRef>> = HashMap::new();
+    if principal.is_teacher() {
+        let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+        let shared: Vec<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
+            "SELECT ls.link_id, u.id, coalesce(u.name, u.email) FROM link_students ls
+             JOIN users u ON u.id = ls.student_id
+             WHERE ls.link_id = ANY($1) ORDER BY lower(coalesce(u.name, u.email))",
+        )
+        .bind(&ids)
+        .fetch_all(&state.db)
+        .await?;
+        for (link, id, name) in shared {
+            by_link.entry(link).or_default().push(UserRef { id, name });
+        }
+    }
+    Ok(rows
+        .into_iter()
+        .map(|r| Link {
+            students: by_link.remove(&r.id).unwrap_or_default(),
             id: r.id,
             url: r.url,
             title: r.title,
             description: r.description,
-            section: r.section,
+            category: r.category_id.map(|id| tree.reference(id)),
+            level: r.level,
+            level_max: r.level_max,
+            audience: r.audience,
             shared_by: UserRef::from_parts(r.shared_by, r.shared_by_name),
             created_at: r.created_at,
             updated_at: r.updated_at,
-        }
+        })
+        .collect())
+}
+
+async fn load(state: &AppState, principal: &Principal, id: Uuid, tree: &Tree) -> ApiResult<Link> {
+    let mut qb = QueryBuilder::new(SELECT);
+    qb.push(" WHERE l.id = ").push_bind(id);
+    if !principal.is_teacher() {
+        visible_to(&mut qb, principal.id);
+    }
+    let row: LinkRow =
+        qb.build_query_as().fetch_optional(&state.db).await?.ok_or_else(|| ApiError::not_found("link"))?;
+    Ok(with_students(state, principal, vec![row], tree).await?.remove(0))
+}
+
+/// A clear message when the page is already shared.
+async fn already_shared(state: &AppState, url_key: &str, except: Option<Uuid>, tree: &Tree) -> ApiResult<()> {
+    let existing: Option<LinkRow> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("{SELECT} WHERE l.url_key = $1 AND l.id IS DISTINCT FROM $2")))
+            .bind(url_key)
+            .bind(except)
+            .fetch_optional(&state.db)
+            .await?;
+    match existing {
+        Some(l) => Err(ApiError::conflict(format!(
+            "already shared as {:?}{}{}",
+            l.title,
+            l.category_id.map(|c| format!(" in {}", tree.path(c))).unwrap_or_default(),
+            l.shared_by_name.map(|n| format!(" by {n}")).unwrap_or_default()
+        ))),
+        None => Ok(()),
     }
 }
 
-const SELECT: &str = "SELECT l.id, l.url, l.title, l.description, l.section, l.shared_by,
-    coalesce(u.name, u.email) AS shared_by_name, l.created_at, l.updated_at
-    FROM links l LEFT JOIN users u ON u.id = l.shared_by";
+/// A level range: `level_max` needs `level` and must not be below it; equal to it means a single level.
+fn levels(level: Option<Level>, level_max: Option<Level>) -> ApiResult<(Option<Level>, Option<Level>)> {
+    match (level, level_max) {
+        (None, Some(_)) => Err(ApiError::bad_request("level_max needs level")),
+        (Some(min), Some(max)) if max < min => Err(ApiError::bad_request("level_max must not be below level")),
+        (Some(min), Some(max)) if max == min => Ok((Some(min), None)),
+        other => Ok(other),
+    }
+}
+
+/// The students of a `selected_students` link: at least one, all of them students. Other audiences have none.
+async fn audience_students(state: &AppState, audience: Audience, mut ids: Vec<Uuid>) -> ApiResult<Vec<Uuid>> {
+    if audience != Audience::SelectedStudents {
+        return Ok(Vec::new());
+    }
+    ids.sort();
+    ids.dedup();
+    if ids.is_empty() {
+        return Err(ApiError::bad_request("choose at least one student, or share with all students"));
+    }
+    let students: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE id = ANY($1) AND role = 'student'")
+        .bind(&ids)
+        .fetch_one(&state.db)
+        .await?;
+    if students != ids.len() as i64 {
+        return Err(ApiError::bad_request("student_ids must all be students"));
+    }
+    Ok(ids)
+}
+
+/// Makes `students` exactly the students a link is shared with.
+async fn set_students(db: &mut PgConnection, link: Uuid, students: &[Uuid]) -> sqlx::Result<()> {
+    sqlx::query("DELETE FROM link_students WHERE link_id = $1 AND NOT (student_id = ANY($2))")
+        .bind(link)
+        .bind(students)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("INSERT INTO link_students (link_id, student_id) SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING")
+        .bind(link)
+        .bind(students)
+        .execute(&mut *db)
+        .await?;
+    Ok(())
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ListLinks {
+    /// Category id or slug; includes its subcategories.
+    pub category: Option<String>,
+    /// Links for this level: those whose range covers it, and links for all levels.
+    pub level: Option<Level>,
+    /// Teachers: only links with this audience.
+    pub audience: Option<Audience>,
+    /// Teachers: the links this student sees (shared with all students or with them).
+    pub student: Option<Uuid>,
+    /// Part of the title, description or address.
+    pub q: Option<String>,
+}
+
+/// List links.
+///
+/// Teachers see every link, with whom it is shared; students see the links shared with all students or with them.
+/// By category (general links last), newest first.
+#[utoipa::path(
+    get, operation_id = "listLinks", path = "/v1/links", tag = "links", params(ListLinks),
+    responses((status = 200, body = Vec<Link>), (status = 404, body = ErrorBody))
+)]
+pub async fn list(
+    State(state): State<AppState>,
+    principal: Principal,
+    Query(query): Query<ListLinks>,
+) -> ApiResult<Json<Vec<Link>>> {
+    let tree = Tree::load(&state.db).await?;
+    let mut qb = QueryBuilder::new(SELECT);
+    qb.push(" WHERE true");
+    if principal.is_teacher() {
+        if let Some(audience) = query.audience {
+            qb.push(" AND l.audience = ").push_bind(audience);
+        }
+        if let Some(student) = query.student {
+            visible_to(&mut qb, student);
+        }
+    } else {
+        visible_to(&mut qb, principal.id);
+    }
+    if let Some(category) = &query.category {
+        qb.push(" AND l.category_id = ANY(").push_bind(tree.subtree(tree.resolve(category)?.id)).push(")");
+    }
+    if let Some(level) = query.level {
+        qb.push(" AND (l.level IS NULL OR (l.level <= ")
+            .push_bind(level)
+            .push(" AND coalesce(l.level_max, l.level) >= ")
+            .push_bind(level)
+            .push("))");
+    }
+    if let Some(q) = non_blank(query.q) {
+        let pattern = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        qb.push(" AND (l.title ILIKE ")
+            .push_bind(pattern.clone())
+            .push(" OR l.description ILIKE ")
+            .push_bind(pattern.clone())
+            .push(" OR l.url ILIKE ")
+            .push_bind(pattern)
+            .push(")");
+    }
+    qb.push(" ORDER BY l.created_at DESC, l.id DESC");
+    let rows: Vec<LinkRow> = qb.build_query_as().fetch_all(&state.db).await?;
+    let mut links = with_students(&state, &principal, rows, &tree).await?;
+    links.sort_by_key(|l| l.category.as_ref().map_or((1, String::new()), |c| (0, c.path.to_lowercase())));
+    Ok(Json(links))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct CreateLink {
+    pub url: String,
+    pub title: String,
+    pub description: Option<String>,
+    /// Category id or slug; none for a general link.
+    pub category: Option<String>,
+    /// None for all levels.
+    pub level: Option<Level>,
+    pub level_max: Option<Level>,
+    /// Default `teachers`.
+    pub audience: Option<Audience>,
+    /// For `selected_students`: who sees it.
+    #[serde(default)]
+    pub student_ids: Vec<Uuid>,
+}
+
+/// Share a link.
+///
+/// Teachers only. Each page can be shared once; sharing it again answers 409 and says who shared it.
+#[utoipa::path(
+    post, operation_id = "createLink", path = "/v1/links", tag = "links", request_body = CreateLink,
+    responses((status = 201, body = Link), (status = 400, body = ErrorBody), (status = 403, body = ErrorBody),
+              (status = 409, body = ErrorBody, description = "Already shared"))
+)]
+pub async fn create(
+    State(state): State<AppState>,
+    principal: Principal,
+    Json(body): Json<CreateLink>,
+) -> ApiResult<(StatusCode, Json<Link>)> {
+    principal.require_teacher()?;
+    let tree = Tree::load(&state.db).await?;
+    let (url, url_key) = normalize_url(&body.url)?;
+    let title = non_blank(Some(body.title)).ok_or_else(|| ApiError::bad_request("title is required"))?;
+    let description = non_blank(body.description);
+    let category_id = non_blank(body.category).map(|c| tree.resolve(&c).map(|r| r.id)).transpose()?;
+    let (level, level_max) = levels(body.level, body.level_max)?;
+    let audience = body.audience.unwrap_or(Audience::Teachers);
+    let students = audience_students(&state, audience, body.student_ids).await?;
+    already_shared(&state, &url_key, None, &tree).await?;
+    let id = Uuid::now_v7();
+    let mut tx = state.db.begin().await?;
+    sqlx::query(
+        "INSERT INTO links (id, url, url_key, title, description, category_id, level, level_max, audience, shared_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    )
+    .bind(id)
+    .bind(&url)
+    .bind(&url_key)
+    .bind(&title)
+    .bind(&description)
+    .bind(category_id)
+    .bind(level)
+    .bind(level_max)
+    .bind(audience)
+    .bind(principal.id)
+    .execute(&mut *tx)
+    .await?;
+    set_students(&mut tx, id, &students).await?;
+    Event::new("link.created", "link", id)
+        .changes(serde_json::json!({
+            "url": url, "title": title, "category_id": category_id, "level": level, "level_max": level_max,
+            "audience": audience, "student_ids": students,
+        }))
+        .record(&mut *tx, (&principal).into())
+        .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(load(&state, &principal, id, &tree).await?)))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct UpdateLink {
+    pub url: Option<String>,
+    pub title: Option<String>,
+    /// An empty string clears it.
+    pub description: Option<String>,
+    /// Category id or slug; `null` makes it a general link.
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
+    pub category: Option<Option<String>>,
+    /// `null` for all levels.
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<Level>)]
+    pub level: Option<Option<Level>>,
+    /// `null` for a single level.
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<Level>)]
+    pub level_max: Option<Option<Level>>,
+    pub audience: Option<Audience>,
+    /// For `selected_students`: replaces who sees it.
+    pub student_ids: Option<Vec<Uuid>>,
+}
+
+/// Update a link.
+///
+/// Teachers only. Also changes who it is shared with.
+#[utoipa::path(
+    patch, operation_id = "updateLink", path = "/v1/links/{id}", tag = "links", params(("id" = Uuid, Path)),
+    request_body = UpdateLink,
+    responses((status = 200, body = Link), (status = 400, body = ErrorBody), (status = 403, body = ErrorBody),
+              (status = 404, body = ErrorBody), (status = 409, body = ErrorBody, description = "Already shared"))
+)]
+pub async fn update(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<Uuid>,
+    Json(body): Json<UpdateLink>,
+) -> ApiResult<Json<Link>> {
+    principal.require_teacher()?;
+    let tree = Tree::load(&state.db).await?;
+    let current = load(&state, &principal, id, &tree).await?;
+    let (url, url_key) = normalize_url(body.url.as_deref().unwrap_or(&current.url))?;
+    already_shared(&state, &url_key, Some(id), &tree).await?;
+    let title = match body.title {
+        Some(t) => non_blank(Some(t)).ok_or_else(|| ApiError::bad_request("title cannot be blank"))?,
+        None => current.title.clone(),
+    };
+    let description = body.description.map_or_else(|| current.description.clone(), |d| non_blank(Some(d)));
+    let current_category = current.category.as_ref().map(|c| c.id);
+    let category_id = match body.category {
+        None => current_category,
+        Some(c) => non_blank(c).map(|c| tree.resolve(&c).map(|r| r.id)).transpose()?,
+    };
+    let (level, level_max) = levels(body.level.unwrap_or(current.level), body.level_max.unwrap_or(current.level_max))?;
+    let audience = body.audience.unwrap_or(current.audience);
+    let mut current_students: Vec<Uuid> = current.students.iter().map(|s| s.id).collect();
+    current_students.sort();
+    let students =
+        audience_students(&state, audience, body.student_ids.unwrap_or_else(|| current_students.clone())).await?;
+    let mut tx = state.db.begin().await?;
+    sqlx::query(
+        "UPDATE links SET url = $2, url_key = $3, title = $4, description = $5, category_id = $6, level = $7,
+           level_max = $8, audience = $9, updated_at = now() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(&url)
+    .bind(&url_key)
+    .bind(&title)
+    .bind(&description)
+    .bind(category_id)
+    .bind(level)
+    .bind(level_max)
+    .bind(audience)
+    .execute(&mut *tx)
+    .await?;
+    set_students(&mut tx, id, &students).await?;
+    let diff = Diff::default()
+        .field("url", &current.url, &url)
+        .field("title", &current.title, &title)
+        .field("description", &current.description, &description)
+        .field("category_id", &current_category, &category_id)
+        .field("level", &current.level, &level)
+        .field("level_max", &current.level_max, &level_max)
+        .field("audience", &current.audience, &audience)
+        .field("student_ids", &current_students, &students);
+    if !diff.is_empty() {
+        Event::new("link.updated", "link", id).changes(diff.into_value()).record(&mut *tx, (&principal).into()).await?;
+    }
+    tx.commit().await?;
+    Ok(Json(load(&state, &principal, id, &tree).await?))
+}
+
+/// Delete a link.
+///
+/// Teachers only.
+#[utoipa::path(
+    delete, operation_id = "deleteLink", path = "/v1/links/{id}", tag = "links", params(("id" = Uuid, Path)),
+    responses((status = 204), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+pub async fn delete(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<Uuid>,
+) -> ApiResult<StatusCode> {
+    principal.require_teacher()?;
+    let tree = Tree::load(&state.db).await?;
+    let link = load(&state, &principal, id, &tree).await?;
+    let mut tx = state.db.begin().await?;
+    sqlx::query("DELETE FROM links WHERE id = $1").bind(id).execute(&mut *tx).await?;
+    Event::new("link.deleted", "link", id)
+        .changes(serde_json::json!({ "url": link.url, "title": link.title }))
+        .record(&mut *tx, (&principal).into())
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
 
 /// Checks an address and returns it with the key that finds duplicates: `https://Example.com/a/#x` and
 /// `https://example.com/a` are the same page.
@@ -82,207 +474,6 @@ pub fn normalize_url(url: &str) -> ApiResult<(String, String)> {
         return Err(ApiError::bad_request(format!("{url:?} is not a web address")));
     }
     Ok((url.to_owned(), format!("{host}/{}", path.trim_end_matches('/'))))
-}
-
-async fn load(state: &AppState, id: Uuid) -> ApiResult<Link> {
-    sqlx::query_as::<_, LinkRow>(sqlx::AssertSqlSafe(format!("{SELECT} WHERE l.id = $1")))
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?
-        .map(Link::from)
-        .ok_or_else(|| ApiError::not_found("link"))
-}
-
-/// A clear message when the page is already shared.
-async fn already_shared(state: &AppState, url_key: &str, except: Option<Uuid>) -> ApiResult<()> {
-    let existing: Option<LinkRow> =
-        sqlx::query_as(sqlx::AssertSqlSafe(format!("{SELECT} WHERE l.url_key = $1 AND l.id IS DISTINCT FROM $2")))
-            .bind(url_key)
-            .bind(except)
-            .fetch_optional(&state.db)
-            .await?;
-    match existing {
-        Some(l) => Err(ApiError::conflict(format!(
-            "already shared as {:?} in {:?}{}",
-            l.title,
-            l.section,
-            l.shared_by_name.map(|n| format!(" by {n}")).unwrap_or_default()
-        ))),
-        None => Ok(()),
-    }
-}
-
-#[derive(Deserialize, IntoParams)]
-#[into_params(parameter_in = Query)]
-pub struct ListLinks {
-    /// Only this section (case-insensitive).
-    pub section: Option<String>,
-    /// Part of the title, description or address.
-    pub q: Option<String>,
-}
-
-/// List shared links.
-///
-/// Every link teachers have shared, by section, newest first within a section. Teachers only.
-#[utoipa::path(
-    get, operation_id = "listLinks", path = "/v1/links", tag = "links", params(ListLinks),
-    responses((status = 200, body = Vec<Link>), (status = 403, body = ErrorBody))
-)]
-pub async fn list(
-    State(state): State<AppState>,
-    principal: Principal,
-    Query(query): Query<ListLinks>,
-) -> ApiResult<Json<Vec<Link>>> {
-    principal.require_teacher()?;
-    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(SELECT);
-    qb.push(" WHERE true");
-    if let Some(section) = non_blank(query.section) {
-        qb.push(" AND lower(l.section) = lower(").push_bind(section).push(")");
-    }
-    if let Some(q) = non_blank(query.q) {
-        let pattern = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
-        qb.push(" AND (l.title ILIKE ")
-            .push_bind(pattern.clone())
-            .push(" OR l.description ILIKE ")
-            .push_bind(pattern.clone())
-            .push(" OR l.url ILIKE ")
-            .push_bind(pattern)
-            .push(")");
-    }
-    qb.push(" ORDER BY lower(l.section), l.created_at DESC, l.id DESC");
-    let rows: Vec<LinkRow> = qb.build_query_as().fetch_all(&state.db).await?;
-    Ok(Json(rows.into_iter().map(Link::from).collect()))
-}
-
-#[derive(Deserialize, ToSchema)]
-pub struct CreateLink {
-    pub url: String,
-    pub title: String,
-    pub description: Option<String>,
-    pub section: String,
-}
-
-/// Share a link.
-///
-/// Each page can be shared once; sharing it again answers 409 and says who shared it.
-#[utoipa::path(
-    post, operation_id = "createLink", path = "/v1/links", tag = "links", request_body = CreateLink,
-    responses((status = 201, body = Link), (status = 400, body = ErrorBody), (status = 403, body = ErrorBody),
-              (status = 409, body = ErrorBody, description = "Already shared"))
-)]
-pub async fn create(
-    State(state): State<AppState>,
-    principal: Principal,
-    Json(body): Json<CreateLink>,
-) -> ApiResult<(StatusCode, Json<Link>)> {
-    principal.require_teacher()?;
-    let (url, url_key) = normalize_url(&body.url)?;
-    let title = non_blank(Some(body.title)).ok_or_else(|| ApiError::bad_request("title is required"))?;
-    let section = non_blank(Some(body.section)).ok_or_else(|| ApiError::bad_request("section is required"))?;
-    let description = non_blank(body.description);
-    already_shared(&state, &url_key, None).await?;
-    let id = Uuid::now_v7();
-    let mut tx = state.db.begin().await?;
-    sqlx::query(
-        "INSERT INTO links (id, url, url_key, title, description, section, shared_by) VALUES ($1, $2, $3, $4, $5, $6, $7)",
-    )
-    .bind(id)
-    .bind(&url)
-    .bind(&url_key)
-    .bind(&title)
-    .bind(&description)
-    .bind(&section)
-    .bind(principal.id)
-    .execute(&mut *tx)
-    .await?;
-    Event::new("link.created", "link", id)
-        .changes(serde_json::json!({ "url": url, "title": title, "section": section }))
-        .record(&mut *tx, (&principal).into())
-        .await?;
-    tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(load(&state, id).await?)))
-}
-
-#[derive(Deserialize, ToSchema)]
-pub struct UpdateLink {
-    pub url: Option<String>,
-    pub title: Option<String>,
-    /// An empty string clears it.
-    pub description: Option<String>,
-    pub section: Option<String>,
-}
-
-/// Update a link.
-#[utoipa::path(
-    patch, operation_id = "updateLink", path = "/v1/links/{id}", tag = "links", params(("id" = Uuid, Path)),
-    request_body = UpdateLink,
-    responses((status = 200, body = Link), (status = 400, body = ErrorBody), (status = 403, body = ErrorBody),
-              (status = 404, body = ErrorBody), (status = 409, body = ErrorBody, description = "Already shared"))
-)]
-pub async fn update(
-    State(state): State<AppState>,
-    principal: Principal,
-    Path(id): Path<Uuid>,
-    Json(body): Json<UpdateLink>,
-) -> ApiResult<Json<Link>> {
-    principal.require_teacher()?;
-    let current = load(&state, id).await?;
-    let (url, url_key) = normalize_url(body.url.as_deref().unwrap_or(&current.url))?;
-    already_shared(&state, &url_key, Some(id)).await?;
-    let title = match body.title {
-        Some(t) => non_blank(Some(t)).ok_or_else(|| ApiError::bad_request("title cannot be blank"))?,
-        None => current.title.clone(),
-    };
-    let section = match body.section {
-        Some(s) => non_blank(Some(s)).ok_or_else(|| ApiError::bad_request("section cannot be blank"))?,
-        None => current.section.clone(),
-    };
-    let description = body.description.map_or_else(|| current.description.clone(), |d| non_blank(Some(d)));
-    let mut tx = state.db.begin().await?;
-    sqlx::query(
-        "UPDATE links SET url = $2, url_key = $3, title = $4, description = $5, section = $6, updated_at = now()
-         WHERE id = $1",
-    )
-    .bind(id)
-    .bind(&url)
-    .bind(&url_key)
-    .bind(&title)
-    .bind(&description)
-    .bind(&section)
-    .execute(&mut *tx)
-    .await?;
-    let diff = Diff::default()
-        .field("url", &current.url, &url)
-        .field("title", &current.title, &title)
-        .field("description", &current.description, &description)
-        .field("section", &current.section, &section);
-    if !diff.is_empty() {
-        Event::new("link.updated", "link", id).changes(diff.into_value()).record(&mut *tx, (&principal).into()).await?;
-    }
-    tx.commit().await?;
-    Ok(Json(load(&state, id).await?))
-}
-
-/// Delete a link.
-#[utoipa::path(
-    delete, operation_id = "deleteLink", path = "/v1/links/{id}", tag = "links", params(("id" = Uuid, Path)),
-    responses((status = 204), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody))
-)]
-pub async fn delete(
-    State(state): State<AppState>,
-    principal: Principal,
-    Path(id): Path<Uuid>,
-) -> ApiResult<StatusCode> {
-    principal.require_teacher()?;
-    let link = load(&state, id).await?;
-    let mut tx = state.db.begin().await?;
-    sqlx::query("DELETE FROM links WHERE id = $1").bind(id).execute(&mut *tx).await?;
-    Event::new("link.deleted", "link", id)
-        .changes(serde_json::json!({ "url": link.url, "title": link.title, "section": link.section }))
-        .record(&mut *tx, (&principal).into())
-        .await?;
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]
