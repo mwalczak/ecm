@@ -1,0 +1,515 @@
+use axum::{extract::State, http::StatusCode};
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::{Postgres, QueryBuilder, types::Json as Jsonb};
+use utoipa::{IntoParams, ToSchema};
+use uuid::Uuid;
+
+use super::{
+    Page, Paging, UserRef, assignments,
+    categories::{CategoryRef, Tree},
+};
+use crate::{
+    AppState,
+    auth::Principal,
+    error::{ApiError, ApiResult, ErrorBody},
+    events::{Diff, Event},
+    extract::{Json, Path, Query},
+    items::{self, Item, ItemInput},
+    models::{Level, double_option, is_slug, language_code, non_blank},
+};
+
+#[derive(Serialize, ToSchema)]
+pub struct Exercise {
+    pub id: Uuid,
+    /// Optional stable name, e.g. `cleft-c1`.
+    pub slug: Option<String>,
+    pub category: CategoryRef,
+    /// The level, or the lower end of the range `level`–`level_max`.
+    pub level: Level,
+    pub level_max: Option<Level>,
+    pub title: String,
+    pub description: Option<String>,
+    /// A reading text or listening transcript the items refer to.
+    pub passage: Option<String>,
+    /// Audio or video, e.g. for listening.
+    pub media_url: Option<String>,
+    /// The language the items' `l1_note`s are written for, e.g. `pl`.
+    pub l1: Option<String>,
+    pub items: Vec<Item>,
+    /// True when answers, explanations and L1 notes are left out: for students, until they submit an attempt.
+    pub answers_hidden: bool,
+    /// Why the exercise was made, e.g. which mistakes it targets.
+    pub rationale: Option<String>,
+    pub author: Option<UserRef>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(sqlx::FromRow)]
+pub struct ExerciseRow {
+    pub id: Uuid,
+    pub slug: Option<String>,
+    pub category_id: Uuid,
+    pub level: Level,
+    pub level_max: Option<Level>,
+    pub title: String,
+    pub description: Option<String>,
+    pub passage: Option<String>,
+    pub media_url: Option<String>,
+    pub l1: Option<String>,
+    pub items: Jsonb<Vec<Item>>,
+    pub rationale: Option<String>,
+    pub author_id: Option<Uuid>,
+    pub author_name: Option<String>,
+    /// Whether the caller may see the answers.
+    pub revealed: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl ExerciseRow {
+    pub fn into_api(self, tree: &Tree) -> Exercise {
+        let items = match self.revealed {
+            true => self.items.0,
+            false => self.items.0.iter().map(Item::redacted).collect(),
+        };
+        Exercise {
+            id: self.id,
+            slug: self.slug,
+            category: tree.reference(self.category_id),
+            level: self.level,
+            level_max: self.level_max,
+            title: self.title,
+            description: self.description,
+            passage: self.passage,
+            media_url: self.media_url,
+            l1: self.l1,
+            items,
+            answers_hidden: !self.revealed,
+            rationale: self.rationale,
+            author: UserRef::from_parts(self.author_id, self.author_name),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+/// Exercises the caller can see: teachers all of them; students the ones they made or were assigned. Answers are
+/// revealed to teachers, to the author, and to students who have submitted an attempt.
+fn select(principal: &Principal) -> QueryBuilder<Postgres> {
+    let mut qb = QueryBuilder::new(
+        "SELECT e.id, e.slug, e.category_id, e.level, e.level_max, e.title, e.description, e.passage, e.media_url,
+                e.l1, e.items, e.rationale, e.author_id, u.name AS author_name, e.created_at, e.updated_at, (",
+    );
+    qb.push_bind(principal.is_teacher())
+        .push(" OR coalesce(e.author_id = ")
+        .push_bind(principal.id)
+        .push(", false) OR EXISTS (SELECT 1 FROM attempts t WHERE t.exercise_id = e.id AND t.student_id = ")
+        .push_bind(principal.id)
+        .push(")) AS revealed FROM exercises e LEFT JOIN users u ON u.id = e.author_id WHERE (")
+        .push_bind(principal.is_teacher())
+        .push(" OR coalesce(e.author_id = ")
+        .push_bind(principal.id)
+        .push(", false) OR EXISTS (SELECT 1 FROM assignments a WHERE a.exercise_id = e.id AND a.student_id = ")
+        .push_bind(principal.id)
+        .push("))");
+    qb
+}
+
+/// Loads an exercise the caller can see, by id or slug.
+pub async fn load_row(state: &AppState, principal: &Principal, id_or_slug: &str) -> ApiResult<ExerciseRow> {
+    let mut qb = select(principal);
+    match Uuid::parse_str(id_or_slug.trim()) {
+        Ok(id) => qb.push(" AND e.id = ").push_bind(id),
+        Err(_) => qb.push(" AND e.slug = ").push_bind(id_or_slug.trim().to_lowercase()),
+    };
+    qb.build_query_as().fetch_optional(&state.db).await?.ok_or_else(|| ApiError::not_found("exercise"))
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ListExercises {
+    /// Category id or slug; includes its subcategories.
+    pub category: Option<String>,
+    /// Exercises for this level (including ranges that cover it).
+    pub level: Option<Level>,
+    /// Author id, or `me`.
+    pub author: Option<String>,
+    /// Exercises assigned to this student (teachers).
+    pub student: Option<Uuid>,
+    /// Part of the title.
+    pub q: Option<String>,
+    /// 1 to 200, default 50.
+    pub limit: Option<i64>,
+    pub offset: Option<i64>,
+}
+
+/// List exercises.
+///
+/// Newest first. Teachers see all exercises; students the ones they made and the ones assigned to them.
+#[utoipa::path(
+    get, operation_id = "listExercises", path = "/v1/exercises", tag = "exercises", params(ListExercises),
+    responses((status = 200, body = Page<Exercise>), (status = 404, body = ErrorBody))
+)]
+pub async fn list(
+    State(state): State<AppState>,
+    principal: Principal,
+    Query(query): Query<ListExercises>,
+) -> ApiResult<Json<Page<Exercise>>> {
+    let (limit, offset) = Paging { limit: query.limit, offset: query.offset }.resolve();
+    let tree = Tree::load(&state.db).await?;
+    let mut qb = select(&principal);
+    if let Some(category) = &query.category {
+        qb.push(" AND e.category_id = ANY(").push_bind(tree.subtree(tree.resolve(category)?.id)).push(")");
+    }
+    if let Some(level) = query.level {
+        qb.push(" AND e.level <= ").push_bind(level).push(" AND coalesce(e.level_max, e.level) >= ").push_bind(level);
+    }
+    if let Some(author) = query.author.as_deref() {
+        let author = match author {
+            "me" => principal.id,
+            id => Uuid::parse_str(id).map_err(|_| ApiError::bad_request("author is a user id or `me`"))?,
+        };
+        qb.push(" AND e.author_id = ").push_bind(author);
+    }
+    if let Some(student) = query.student {
+        qb.push(" AND EXISTS (SELECT 1 FROM assignments s WHERE s.exercise_id = e.id AND s.student_id = ")
+            .push_bind(student)
+            .push(")");
+    }
+    if let Some(q) = non_blank(query.q) {
+        let pattern = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        qb.push(" AND e.title ILIKE ").push_bind(pattern);
+    }
+    qb.push(" ORDER BY e.created_at DESC, e.id DESC LIMIT ").push_bind(limit + 1).push(" OFFSET ").push_bind(offset);
+    let rows: Vec<ExerciseRow> = qb.build_query_as().fetch_all(&state.db).await?;
+    let exercises = rows.into_iter().map(|r| r.into_api(&tree)).collect();
+    Ok(Json(Page::from_rows(exercises, limit, offset)))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct CreateExercise {
+    /// Category id or slug.
+    #[schema(example = "conditionals")]
+    pub category: String,
+    /// Optional stable name, e.g. `third-conditional-c1`.
+    pub slug: Option<String>,
+    pub level: Level,
+    /// For a range, e.g. `level` C1 and `level_max` C2.
+    pub level_max: Option<Level>,
+    #[schema(example = "Third conditional: regrets")]
+    pub title: String,
+    pub description: Option<String>,
+    pub passage: Option<String>,
+    pub media_url: Option<String>,
+    /// The language of the items' `l1_note`s, e.g. `pl`.
+    pub l1: Option<String>,
+    pub items: Vec<ItemInput>,
+    /// Why this exercise, e.g. "missed 4 of 6 third-conditional items last week".
+    pub rationale: Option<String>,
+    /// Teachers: student ids to assign it to right away. A student's own exercise is always assigned to them.
+    #[serde(default)]
+    pub assign_to: Vec<Uuid>,
+    /// For the assignments made with `assign_to`.
+    pub due_on: Option<NaiveDate>,
+    /// For the assignments made with `assign_to`, e.g. "before Thursday's lesson".
+    pub note: Option<String>,
+}
+
+/// The validated fields of an exercise.
+pub struct Fields {
+    pub category_id: Uuid,
+    pub slug: Option<String>,
+    pub level: Level,
+    pub level_max: Option<Level>,
+    pub title: String,
+    pub description: Option<String>,
+    pub passage: Option<String>,
+    pub media_url: Option<String>,
+    pub l1: Option<String>,
+    pub items: Vec<Item>,
+    pub rationale: Option<String>,
+}
+
+pub fn check_slug(slug: Option<String>) -> ApiResult<Option<String>> {
+    let slug = non_blank(slug).map(|s| s.to_lowercase());
+    if slug.as_deref().is_some_and(|s| !is_slug(s) || Uuid::parse_str(s).is_ok()) {
+        return Err(ApiError::bad_request(
+            "invalid slug: lowercase letters and digits in dash-separated words, e.g. `cleft-c1`",
+        ));
+    }
+    Ok(slug)
+}
+
+impl Fields {
+    pub fn check(&self) -> ApiResult<()> {
+        if self.level_max.is_some_and(|max| max < self.level) {
+            return Err(ApiError::bad_request("level_max must not be below level"));
+        }
+        if self.media_url.as_deref().is_some_and(|u| !(u.starts_with("https://") || u.starts_with("http://"))) {
+            return Err(ApiError::bad_request("media_url must be an http(s) URL"));
+        }
+        Ok(())
+    }
+
+    /// Inserts or updates the exercise and logs it.
+    pub async fn save(
+        &self,
+        db: &mut sqlx::PgConnection,
+        id: Uuid,
+        author_id: Option<Uuid>,
+        principal: &Principal,
+    ) -> ApiResult<()> {
+        sqlx::query(
+            "INSERT INTO exercises (id, category_id, slug, level, level_max, title, description, passage, media_url, l1,
+                                    items, rationale, author_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+        )
+        .bind(id)
+        .bind(self.category_id)
+        .bind(&self.slug)
+        .bind(self.level)
+        .bind(self.level_max)
+        .bind(&self.title)
+        .bind(&self.description)
+        .bind(&self.passage)
+        .bind(&self.media_url)
+        .bind(&self.l1)
+        .bind(Jsonb(&self.items))
+        .bind(&self.rationale)
+        .bind(author_id)
+        .execute(&mut *db)
+        .await
+        .map_err(|e| match ApiError::from(e) {
+            ApiError::Conflict(_) => ApiError::conflict(format!("an exercise with slug {:?} already exists", self.slug)),
+            other => other,
+        })?;
+        Event::new("exercise.created", "exercise", id)
+            .changes(serde_json::json!({
+                "category_id": self.category_id, "slug": self.slug, "level": self.level, "level_max": self.level_max,
+                "title": self.title, "items": self.items.len(),
+            }))
+            .record(&mut *db, principal.into())
+            .await?;
+        Ok(())
+    }
+}
+
+/// Create an exercise.
+///
+/// Teachers create exercises for anyone and can assign them at once with `assign_to`. Students (or their agents)
+/// create exercises for themselves: those are assigned to them and visible only to them and the teacher.
+#[utoipa::path(
+    post, operation_id = "createExercise", path = "/v1/exercises", tag = "exercises", request_body = CreateExercise,
+    responses((status = 201, body = Exercise), (status = 400, body = ErrorBody), (status = 403, body = ErrorBody), (status = 409, body = ErrorBody, description = "Slug taken"))
+)]
+pub async fn create(
+    State(state): State<AppState>,
+    principal: Principal,
+    Json(body): Json<CreateExercise>,
+) -> ApiResult<(StatusCode, Json<Exercise>)> {
+    let students = match principal.is_teacher() {
+        true => body.assign_to.clone(),
+        false if body.assign_to.iter().all(|&s| s == principal.id) => vec![principal.id],
+        false => return Err(ApiError::forbidden("students can only assign exercises to themselves")),
+    };
+    let tree = Tree::load(&state.db).await?;
+    let fields = Fields {
+        category_id: tree.resolve(&body.category)?.id,
+        slug: check_slug(body.slug)?,
+        level: body.level,
+        level_max: body.level_max.filter(|&max| max != body.level),
+        title: non_blank(Some(body.title)).ok_or_else(|| ApiError::bad_request("title is required"))?,
+        description: non_blank(body.description),
+        passage: non_blank(body.passage),
+        media_url: non_blank(body.media_url),
+        l1: language_code(body.l1).map_err(ApiError::bad_request)?,
+        items: items::validate(body.items).map_err(ApiError::bad_request)?,
+        rationale: non_blank(body.rationale),
+    };
+    fields.check()?;
+    let id = Uuid::now_v7();
+    let mut tx = state.db.begin().await?;
+    fields.save(&mut tx, id, Some(principal.id), &principal).await?;
+    assignments::insert(&mut tx, &principal, id, &students, body.due_on, non_blank(body.note)).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(load_row(&state, &principal, &id.to_string()).await?.into_api(&tree))))
+}
+
+/// Get an exercise.
+///
+/// Students get it without answers, explanations and L1 notes until they have submitted an attempt.
+#[utoipa::path(
+    get, operation_id = "getExercise", path = "/v1/exercises/{id}", tag = "exercises",
+    params(("id" = String, Path, description = "Exercise id or slug")),
+    responses((status = 200, body = Exercise), (status = 404, body = ErrorBody))
+)]
+pub async fn get(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Exercise>> {
+    let tree = Tree::load(&state.db).await?;
+    Ok(Json(load_row(&state, &principal, &id).await?.into_api(&tree)))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct UpdateExercise {
+    /// Category id or slug.
+    pub category: Option<String>,
+    /// `null` clears it.
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
+    pub slug: Option<Option<String>>,
+    pub level: Option<Level>,
+    /// `null` clears it.
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<Level>)]
+    pub level_max: Option<Option<Level>>,
+    pub title: Option<String>,
+    /// An empty string clears it (as for the other texts).
+    pub description: Option<String>,
+    pub passage: Option<String>,
+    pub media_url: Option<String>,
+    pub l1: Option<String>,
+    /// Replaces all items. Past attempts keep a copy of the items they answered.
+    pub items: Option<Vec<ItemInput>>,
+    pub rationale: Option<String>,
+}
+
+fn can_edit(principal: &Principal, row: &ExerciseRow) -> ApiResult<()> {
+    match principal.is_teacher() || row.author_id == Some(principal.id) {
+        true => Ok(()),
+        false => Err(ApiError::forbidden("students can change only the exercises they made")),
+    }
+}
+
+/// Update an exercise.
+///
+/// Teachers can change any exercise; students the ones they made.
+#[utoipa::path(
+    patch, operation_id = "updateExercise", path = "/v1/exercises/{id}", tag = "exercises",
+    params(("id" = String, Path, description = "Exercise id or slug")), request_body = UpdateExercise,
+    responses((status = 200, body = Exercise), (status = 400, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+pub async fn update(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateExercise>,
+) -> ApiResult<Json<Exercise>> {
+    let current = load_row(&state, &principal, &id).await?;
+    can_edit(&principal, &current)?;
+    let tree = Tree::load(&state.db).await?;
+    let text = |new: Option<String>, old: &Option<String>| new.map_or_else(|| old.clone(), |v| non_blank(Some(v)));
+    let level = body.level.unwrap_or(current.level);
+    let fields = Fields {
+        category_id: body.category.map(|c| tree.resolve(&c).map(|r| r.id)).transpose()?.unwrap_or(current.category_id),
+        slug: match body.slug {
+            Some(s) => check_slug(s)?,
+            None => current.slug.clone(),
+        },
+        level,
+        level_max: body.level_max.unwrap_or(current.level_max).filter(|&max| max != level),
+        title: match body.title {
+            Some(t) => non_blank(Some(t)).ok_or_else(|| ApiError::bad_request("title cannot be blank"))?,
+            None => current.title.clone(),
+        },
+        description: text(body.description, &current.description),
+        passage: text(body.passage, &current.passage),
+        media_url: text(body.media_url, &current.media_url),
+        l1: match body.l1 {
+            Some(l) => language_code(Some(l)).map_err(ApiError::bad_request)?,
+            None => current.l1.clone(),
+        },
+        items: match body.items {
+            Some(items) => items::validate(items).map_err(ApiError::bad_request)?,
+            None => current.items.0.clone(),
+        },
+        rationale: text(body.rationale, &current.rationale),
+    };
+    fields.check()?;
+    let mut tx = state.db.begin().await?;
+    update_fields(&mut tx, current.id, &fields).await?;
+    let diff = Diff::default()
+        .field("category_id", &current.category_id, &fields.category_id)
+        .field("slug", &current.slug, &fields.slug)
+        .field("level", &current.level, &fields.level)
+        .field("level_max", &current.level_max, &fields.level_max)
+        .field("title", &current.title, &fields.title)
+        .changed("description", &current.description, &fields.description)
+        .changed("passage", &current.passage, &fields.passage)
+        .field("media_url", &current.media_url, &fields.media_url)
+        .field("l1", &current.l1, &fields.l1)
+        .changed("items", &current.items.0, &fields.items)
+        .changed("rationale", &current.rationale, &fields.rationale);
+    if !diff.is_empty() {
+        Event::new("exercise.updated", "exercise", current.id)
+            .changes(diff.into_value())
+            .record(&mut *tx, (&principal).into())
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(Json(load_row(&state, &principal, &current.id.to_string()).await?.into_api(&tree)))
+}
+
+pub async fn update_fields(db: &mut sqlx::PgConnection, id: Uuid, fields: &Fields) -> ApiResult<()> {
+    sqlx::query(
+        "UPDATE exercises SET category_id = $2, slug = $3, level = $4, level_max = $5, title = $6, description = $7,
+           passage = $8, media_url = $9, l1 = $10, items = $11, rationale = $12, updated_at = now()
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(fields.category_id)
+    .bind(&fields.slug)
+    .bind(fields.level)
+    .bind(fields.level_max)
+    .bind(&fields.title)
+    .bind(&fields.description)
+    .bind(&fields.passage)
+    .bind(&fields.media_url)
+    .bind(&fields.l1)
+    .bind(Jsonb(&fields.items))
+    .bind(&fields.rationale)
+    .execute(db)
+    .await
+    .map_err(|e| match ApiError::from(e) {
+        ApiError::Conflict(_) => ApiError::conflict(format!("an exercise with slug {:?} already exists", fields.slug)),
+        other => other,
+    })?;
+    Ok(())
+}
+
+/// Delete an exercise.
+///
+/// Only one nobody has attempted yet, since attempts are the students' history. Its assignments go with it.
+#[utoipa::path(
+    delete, operation_id = "deleteExercise", path = "/v1/exercises/{id}", tag = "exercises",
+    params(("id" = String, Path, description = "Exercise id or slug")),
+    responses((status = 204), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody), (status = 409, body = ErrorBody, description = "Has attempts"))
+)]
+pub async fn delete(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let exercise = load_row(&state, &principal, &id).await?;
+    can_edit(&principal, &exercise)?;
+    let attempted: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM attempts WHERE exercise_id = $1)")
+        .bind(exercise.id)
+        .fetch_one(&state.db)
+        .await?;
+    if attempted {
+        return Err(ApiError::conflict("students have attempted this exercise; it stays as part of their history"));
+    }
+    let mut tx = state.db.begin().await?;
+    sqlx::query("DELETE FROM assignments WHERE exercise_id = $1").bind(exercise.id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM exercises WHERE id = $1").bind(exercise.id).execute(&mut *tx).await?;
+    Event::new("exercise.deleted", "exercise", exercise.id)
+        .changes(serde_json::json!({ "slug": exercise.slug, "title": exercise.title }))
+        .record(&mut *tx, (&principal).into())
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}

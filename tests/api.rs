@@ -1,0 +1,514 @@
+use std::sync::{Arc, Mutex};
+
+use axum::{
+    Router,
+    body::Body,
+    http::{Method, Request, StatusCode},
+};
+use ecm::{
+    AppState, auth,
+    events::Actor,
+    mail::{Mail, Mailer},
+};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use tower::ServiceExt;
+use uuid::Uuid;
+
+struct TestApp {
+    router: Router,
+    state: AppState,
+    mails: Arc<Mutex<Vec<Mail>>>,
+}
+
+impl TestApp {
+    fn new(db: PgPool) -> Self {
+        let mails = Arc::new(Mutex::new(Vec::new()));
+        let state = AppState {
+            db,
+            mailer: Arc::new(Mailer::Memory(mails.clone())),
+            public_url: Some("https://ecm.test".to_owned()),
+            rate_limiter: Arc::new(ecm::ratelimit::RateLimiter::new(0)),
+        };
+        Self { router: ecm::app(state.clone()), state, mails }
+    }
+
+    async fn teacher(&self) -> String {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO users (id, email, name, role) VALUES ($1, 'teacher@example.com', 'Ms Smith', 'teacher')
+             RETURNING id",
+        )
+        .bind(Uuid::now_v7())
+        .fetch_one(&self.state.db)
+        .await
+        .unwrap();
+        let mut db = self.state.db.acquire().await.unwrap();
+        auth::create_key(&mut db, id, None, Actor::System).await.unwrap().key
+    }
+
+    /// Adds a student through the API; returns (id, key from the welcome e-mail).
+    async fn student(&self, teacher: &str, email: &str, body: Value) -> (String, String) {
+        let mut body = body;
+        body["email"] = email.into();
+        let (s, student) = self.post("/v1/students", teacher, body).await;
+        assert_eq!(s, StatusCode::CREATED, "{student}");
+        let mail = self.mails.lock().unwrap().pop().expect("a welcome e-mail");
+        assert_eq!(mail.to, email);
+        (student["id"].as_str().unwrap().to_owned(), mailed_key(&mail))
+    }
+
+    async fn call(&self, method: Method, path: &str, key: Option<&str>, body: Option<Value>) -> (StatusCode, Value) {
+        let mut req = Request::builder().method(method).uri(path);
+        if let Some(key) = key {
+            req = req.header("authorization", format!("Bearer {key}"));
+        }
+        let req = match body {
+            Some(b) => req.header("content-type", "application/json").body(Body::from(b.to_string())),
+            None => req.body(Body::empty()),
+        }
+        .unwrap();
+        let res = self.router.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let value =
+            serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()));
+        (status, value)
+    }
+
+    async fn get(&self, path: &str, key: &str) -> (StatusCode, Value) {
+        self.call(Method::GET, path, Some(key), None).await
+    }
+    async fn post(&self, path: &str, key: &str, body: Value) -> (StatusCode, Value) {
+        self.call(Method::POST, path, Some(key), Some(body)).await
+    }
+    async fn patch(&self, path: &str, key: &str, body: Value) -> (StatusCode, Value) {
+        self.call(Method::PATCH, path, Some(key), Some(body)).await
+    }
+    async fn delete(&self, path: &str, key: &str) -> (StatusCode, Value) {
+        self.call(Method::DELETE, path, Some(key), None).await
+    }
+
+    /// Grammar › Conditionals.
+    async fn categories(&self, teacher: &str) {
+        let (s, c) = self.post("/v1/categories", teacher, json!({ "name": "Grammar" })).await;
+        assert_eq!(s, StatusCode::CREATED, "{c}");
+        let (s, c) = self
+            .post(
+                "/v1/categories",
+                teacher,
+                json!({ "parent": "grammar", "name": "Conditionals", "levels": { "c1": "Mixed conditionals", "B1": "First and second" } }),
+            )
+            .await;
+        assert_eq!(s, StatusCode::CREATED, "{c}");
+    }
+}
+
+/// The key in a welcome e-mail.
+fn mailed_key(mail: &Mail) -> String {
+    mail.body.split_whitespace().find(|w| w.starts_with("ecm_u_")).unwrap().to_owned()
+}
+
+fn exercise_body(assign_to: &[&str]) -> Value {
+    json!({
+        "category": "conditionals",
+        "slug": "mixed-c1",
+        "level": "C1",
+        "title": "Mixed conditionals",
+        "l1": "PL",
+        "rationale": "Keeps using 'would' in the if-clause",
+        "items": [
+            {
+                "type": "multiple_choice", "skill": "mixed-conditional",
+                "prompt": "If I ___ the job, I would be in Berlin now.",
+                "options": [{ "text": "took" }, { "text": "had taken" }, { "text": "would take" }],
+                "correct_option_id": "b", "hint": "The if-part is about the past.",
+                "explanation": "Past condition: had + past participle.", "l1_note": "Polish uses one form for both."
+            },
+            {
+                "type": "gap_fill", "skill": "Mixed-Conditional",
+                "prompt": "If she ___ (not miss) the train, she would be here.",
+                "answers": ["hadn't missed", "had not missed"]
+            },
+            { "id": "free", "type": "open", "skill": "mixed-conditional", "prompt": "Write about a past decision." }
+        ],
+        "assign_to": assign_to,
+        "due_on": "2026-12-10",
+        "note": "Before Thursday"
+    })
+}
+
+#[sqlx::test]
+async fn public_routes_and_auth(db: PgPool) {
+    let app = TestApp::new(db);
+    let (s, body) = app.call(Method::GET, "/healthz", None, None).await;
+    assert_eq!((s, body), (StatusCode::OK, json!("ok")));
+    let (s, doc) = app.call(Method::GET, "/openapi.json", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(doc["servers"][0]["url"], "https://ecm.test");
+    assert!(doc["paths"]["/v1/students/{id}/context"]["get"].is_object());
+    let (s, _) = app.call(Method::GET, "/", None, None).await;
+    assert_eq!(s, StatusCode::SEE_OTHER, "the root leads to the docs");
+    let (s, skill) = app.call(Method::GET, "/skills/ecm-lesson-prep/SKILL.md", None, None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(skill.as_str().unwrap().starts_with("---\nname: ecm-lesson-prep"));
+
+    let (s, body) = app.call(Method::GET, "/v1/me", None, None).await;
+    assert_eq!((s, body["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("unauthorized")));
+    let (s, _) = app.get("/v1/me", "ecm_u_nope").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test]
+async fn teacher_adds_students_who_see_only_themselves(db: PgPool) {
+    let app = TestApp::new(db);
+    let teacher = app.teacher().await;
+    let (ola_id, ola) = app
+        .student(
+            &teacher,
+            "ola@example.com",
+            json!({ "name": "Ola", "level": "C1", "native_language": "PL", "goals": "Job interviews", "notes": "Shy" }),
+        )
+        .await;
+    let (piotr_id, piotr) = app.student(&teacher, "piotr@example.com", json!({})).await;
+
+    let (_, me) = app.get("/v1/me", &ola).await;
+    assert_eq!(me["role"], "student");
+    assert_eq!(me["level"], "C1");
+    assert_eq!(me["native_language"], "pl");
+    let (_, me) = app.get("/v1/me", &teacher).await;
+    assert_eq!(me["role"], "teacher");
+    assert!(me.get("level").is_none());
+
+    let (_, list) = app.get("/v1/students?level=C1", &teacher).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(list["items"][0]["notes"], "Shy");
+    let (_, list) = app.get("/v1/students?q=PIOTR", &teacher).await;
+    assert_eq!(list["items"][0]["id"], piotr_id.as_str());
+
+    // Students: themselves only, without the teacher's notes.
+    let (s, _) = app.get("/v1/students", &ola).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, me) = app.get("/v1/students/me", &ola).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(me["id"], ola_id.as_str());
+    assert!(me.get("notes").is_none());
+    let (s, _) = app.get(&format!("/v1/students/{piotr_id}"), &ola).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = app.get(&format!("/v1/students/{ola_id}/context"), &piotr).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Students edit their own profile, but not their level or the notes.
+    let (s, me) = app.patch("/v1/students/me", &ola, json!({ "goals": "IELTS 7.5", "name": "Aleksandra" })).await;
+    assert_eq!(s, StatusCode::OK, "{me}");
+    assert_eq!((me["goals"].as_str(), me["name"].as_str()), (Some("IELTS 7.5"), Some("Aleksandra")));
+    let (s, _) = app.patch("/v1/students/me", &ola, json!({ "level": "C2" })).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, st) = app.patch(&format!("/v1/students/{ola_id}"), &teacher, json!({ "level": "C2" })).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!((st["level"].as_str(), st["notes"].as_str()), (Some("C2"), Some("Shy")), "notes kept");
+
+    // Same e-mail twice; invalid input.
+    let (s, _) = app.post("/v1/students", &teacher, json!({ "email": "OLA@example.com" })).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = app.post("/v1/students", &teacher, json!({ "email": "nope" })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) =
+        app.post("/v1/students", &teacher, json!({ "email": "x@example.com", "native_language": "polish" })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Keys for agents.
+    let (s, key) = app.post("/v1/me/keys", &ola, json!({ "name": "claude agent" })).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let agent = key["key"].as_str().unwrap();
+    let (s, _) = app.get("/v1/students/me/context", agent).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = app.delete(&format!("/v1/keys/{}", key["id"].as_str().unwrap()), &piotr).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "not piotr's key");
+    let (s, _) = app.delete(&format!("/v1/keys/{}", key["id"].as_str().unwrap()), &ola).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = app.get("/v1/me", agent).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (s, _) = app.delete(&format!("/v1/students/{piotr_id}"), &teacher).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = app.get("/v1/me", &piotr).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[sqlx::test]
+async fn category_tree(db: PgPool) {
+    let app = TestApp::new(db);
+    let teacher = app.teacher().await;
+    app.categories(&teacher).await;
+    let (_, vocab) = app.post("/v1/categories", &teacher, json!({ "name": "Vocabulary", "position": -1 })).await;
+    assert_eq!(vocab["slug"], "vocabulary");
+
+    let (s, tree) = app.get("/v1/categories", &teacher).await;
+    assert_eq!(s, StatusCode::OK);
+    let roots: Vec<&str> = tree.as_array().unwrap().iter().map(|c| c["slug"].as_str().unwrap()).collect();
+    assert_eq!(roots, ["vocabulary", "grammar"], "ordered by position");
+    let conditionals = &tree[1]["children"][0];
+    assert_eq!(conditionals["path"], "Grammar › Conditionals");
+    assert_eq!(conditionals["levels"], json!({ "B1": "First and second", "C1": "Mixed conditionals" }));
+
+    let (_, flat) = app.get("/v1/categories?format=flat", &teacher).await;
+    assert_eq!(flat.as_array().unwrap().len(), 3);
+    assert!(flat[0].get("children").is_none());
+
+    // Moving under its own subtree is refused; moving elsewhere works.
+    let (s, _) = app.patch("/v1/categories/grammar", &teacher, json!({ "parent": "conditionals" })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, moved) = app.patch("/v1/categories/conditionals", &teacher, json!({ "parent": null })).await;
+    assert_eq!((s, moved["path"].as_str()), (StatusCode::OK, Some("Conditionals")));
+
+    let (s, _) = app.post("/v1/categories", &teacher, json!({ "name": "Grammar" })).await;
+    assert_eq!(s, StatusCode::CONFLICT, "slug taken");
+    let (s, _) = app.post("/v1/categories", &teacher, json!({ "name": "X", "levels": { "D1": "?" } })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let (_, student) = app.student(&teacher, "ola@example.com", json!({})).await;
+    let (s, _) = app.get("/v1/categories", &student).await;
+    assert_eq!(s, StatusCode::OK, "students read the tree");
+    let (s, _) = app.post("/v1/categories", &student, json!({ "name": "Mine" })).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let (s, _) = app.delete("/v1/categories/vocabulary", &teacher).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+}
+
+#[sqlx::test]
+async fn exercise_attempt_review_and_history(db: PgPool) {
+    let app = TestApp::new(db);
+    let teacher = app.teacher().await;
+    app.categories(&teacher).await;
+    let (ola_id, ola) = app.student(&teacher, "ola@example.com", json!({ "level": "C1" })).await;
+    let (_, piotr) = app.student(&teacher, "piotr@example.com", json!({})).await;
+
+    let (s, exercise) = app.post("/v1/exercises", &teacher, exercise_body(&[&ola_id])).await;
+    assert_eq!(s, StatusCode::CREATED, "{exercise}");
+    assert_eq!(exercise["category"]["path"], "Grammar › Conditionals");
+    assert_eq!(exercise["l1"], "pl");
+    assert_eq!(exercise["items"][0]["id"], "q1");
+    assert_eq!(exercise["items"][0]["options"][1], json!({ "id": "b", "text": "had taken" }));
+    assert_eq!(exercise["answers_hidden"], false, "teachers see answers");
+    let id = exercise["id"].as_str().unwrap();
+
+    // Invalid items are explained.
+    let mut bad = exercise_body(&[]);
+    bad["slug"] = Value::Null;
+    bad["items"][0]["correct_option_id"] = "z".into();
+    let (s, err) = app.post("/v1/exercises", &teacher, bad).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(err["message"].as_str().unwrap().contains("item \"q1\""), "{err}");
+
+    // The student sees the exercise without answers; others don't see it at all.
+    let (s, seen) = app.get("/v1/exercises/mixed-c1", &ola).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(seen["answers_hidden"], true);
+    let q1 = &seen["items"][0];
+    assert!(q1.get("correct_option_id").is_none() && q1.get("explanation").is_none() && q1.get("l1_note").is_none());
+    assert_eq!(q1["hint"], "The if-part is about the past.", "hints are shown before answering");
+    assert!(seen["items"][1].get("answers").is_none());
+    let (s, _) = app.get(&format!("/v1/exercises/{id}"), &piotr).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, list) = app.get("/v1/exercises", &piotr).await;
+    assert_eq!(list["items"], json!([]));
+
+    let (_, assignments) = app.get("/v1/assignments", &ola).await;
+    let assignment = &assignments["items"][0];
+    assert_eq!((assignment["status"].as_str(), assignment["due_on"].as_str()), (Some("assigned"), Some("2026-12-10")));
+    assert_eq!(assignment["assigned_by"]["name"], "Ms Smith");
+
+    // Submitting: graded at once, except the open answer.
+    let (s, _) = app.post(&format!("/v1/exercises/{id}/attempts"), &piotr, json!({ "answers": [] })).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = app.post(&format!("/v1/exercises/{id}/attempts"), &teacher, json!({ "answers": [] })).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = app
+        .post(&format!("/v1/exercises/{id}/attempts"), &ola, json!({ "answers": [{ "item_id": "q9", "answer": "x" }] }))
+        .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let answers = json!({ "answers": [
+        { "item_id": "q1", "answer": "would take" },
+        { "item_id": "q2", "answer": "Hadn\u{2019}t missed." },
+        { "item_id": "free", "answer": "If I hadn't moved, I would be poorer." }
+    ] });
+    let (s, attempt) = app.post(&format!("/v1/exercises/{id}/attempts"), &ola, answers).await;
+    assert_eq!(s, StatusCode::CREATED, "{attempt}");
+    assert_eq!(attempt["score"], json!({ "correct": 1, "wrong": 1, "pending": 1, "total": 3 }));
+    let q1 = &attempt["answers"][0];
+    assert_eq!((q1["given"].as_str(), q1["correct"].as_bool()), (Some("would take"), Some(false)));
+    assert_eq!(q1["expected"], json!(["had taken"]));
+    assert_eq!(q1["l1_note"], "Polish uses one form for both.");
+    assert_eq!(attempt["answers"][1]["correct"], true);
+    assert_eq!(attempt["answers"][2]["correct"], Value::Null);
+    assert_eq!(attempt["reviewed_at"], Value::Null);
+
+    let (_, seen) = app.get(&format!("/v1/exercises/{id}"), &ola).await;
+    assert_eq!(seen["answers_hidden"], false, "answers are shown after submitting");
+    let (_, a) = app.get(&format!("/v1/assignments/{}", assignment["id"].as_str().unwrap()), &ola).await;
+    assert_eq!((a["status"].as_str(), a["attempts"].as_i64()), (Some("submitted"), Some(1)));
+
+    // Teacher's review queue; grading the open answer completes the assignment.
+    let (_, queue) = app.get("/v1/attempts?pending=true", &teacher).await;
+    assert_eq!(queue["items"].as_array().unwrap().len(), 1);
+    let attempt_id = attempt["id"].as_str().unwrap();
+    let (s, _) = app.patch(&format!("/v1/attempts/{attempt_id}"), &ola, json!({ "feedback": "great" })).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, reviewed) = app
+        .patch(
+            &format!("/v1/attempts/{attempt_id}"),
+            &teacher,
+            json!({ "answers": [{ "item_id": "free", "correct": true, "feedback": "Nice mixed conditional." }], "feedback": "Good work" }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{reviewed}");
+    assert_eq!(reviewed["score"], json!({ "correct": 2, "wrong": 1, "pending": 0, "total": 3 }));
+    assert!(reviewed["reviewed_at"].is_string());
+    let (_, queue) = app.get("/v1/attempts?pending=true", &teacher).await;
+    assert_eq!(queue["items"], json!([]));
+    let (_, a) = app.get(&format!("/v1/assignments/{}", assignment["id"].as_str().unwrap()), &ola).await;
+    assert_eq!(a["status"], "completed");
+
+    // History: progress, mistakes, and the agent context.
+    let (_, progress) = app.get("/v1/students/me/progress", &ola).await;
+    assert_eq!(progress["totals"], json!({ "correct": 2, "wrong": 1, "pending": 0, "total": 3 }));
+    assert_eq!(progress["categories"][0]["category"]["slug"], "conditionals");
+    assert_eq!(progress["categories"][0]["accuracy"], 0.67);
+    assert_eq!(progress["skills"].as_array().unwrap().len(), 1, "skills group case-insensitively");
+    assert_eq!(progress["skills"][0]["wrong"], 1);
+    let (_, mistakes) = app.get(&format!("/v1/students/{ola_id}/mistakes?category=grammar"), &teacher).await;
+    let mistakes = mistakes["items"].as_array().unwrap();
+    assert_eq!(mistakes.len(), 1);
+    assert_eq!(mistakes[0]["prompt"], "If I ___ the job, I would be in Berlin now.");
+    assert_eq!(mistakes[0]["exercise"]["title"], "Mixed conditionals");
+    let (_, none) = app.get(&format!("/v1/students/{ola_id}/mistakes?skill=articles"), &teacher).await;
+    assert_eq!(none["items"], json!([]));
+
+    let (s, context) = app.get(&format!("/v1/students/{ola_id}/context"), &teacher).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(context["student"]["level"], "C1");
+    assert_eq!(context["recent_mistakes"].as_array().unwrap().len(), 1);
+    assert_eq!(context["open_assignments"], json!([]));
+    assert_eq!(context["recent_attempts"][0]["score"]["correct"], 2);
+
+    // History stays: the attempted exercise can't be deleted, its items can still change.
+    let (s, _) = app.delete(&format!("/v1/exercises/{id}"), &teacher).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = app
+        .patch(&format!("/v1/exercises/{id}"), &teacher, json!({ "items": [{ "type": "open", "prompt": "New" }] }))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, mistakes) = app.get("/v1/students/me/mistakes", &ola).await;
+    assert_eq!(mistakes["items"][0]["prompt"], "If I ___ the job, I would be in Berlin now.", "answers keep a copy");
+
+    // Assigning again keeps the existing assignment; the action log records it all.
+    let (s, again) =
+        app.post(&format!("/v1/exercises/{id}/assignments"), &teacher, json!({ "student_ids": [ola_id] })).await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(again[0]["id"], assignment["id"]);
+    let (_, events) = app.get(&format!("/v1/events?student_id={ola_id}"), &teacher).await;
+    let actions: Vec<&str> =
+        events["items"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+    assert_eq!(actions, ["attempt.reviewed", "attempt.submitted", "assignment.created", "user.created"]);
+    let (s, _) = app.get("/v1/events", &ola).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test]
+async fn students_make_their_own_exercises(db: PgPool) {
+    let app = TestApp::new(db);
+    let teacher = app.teacher().await;
+    app.categories(&teacher).await;
+    let (ola_id, ola) = app.student(&teacher, "ola@example.com", json!({})).await;
+    let (piotr_id, piotr) = app.student(&teacher, "piotr@example.com", json!({})).await;
+
+    let (s, _) = app.post("/v1/exercises", &ola, exercise_body(&[&piotr_id])).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "only to themselves");
+    let (s, exercise) = app.post("/v1/exercises", &ola, exercise_body(&[])).await;
+    assert_eq!(s, StatusCode::CREATED, "{exercise}");
+    assert_eq!(exercise["author"]["id"], ola_id.as_str());
+    assert_eq!(exercise["answers_hidden"], false, "the author sees the answers");
+    let id = exercise["id"].as_str().unwrap();
+
+    let (_, mine) = app.get("/v1/assignments?student=me&status=open", &ola).await;
+    assert_eq!(mine["items"][0]["exercise"]["id"], id, "assigned to the author");
+    let (s, _) = app.get(&format!("/v1/exercises/{id}"), &piotr).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, all) = app.get("/v1/exercises?author=me", &ola).await;
+    assert_eq!(all["items"].as_array().unwrap().len(), 1);
+    let (_, teachers) = app.get(&format!("/v1/exercises?student={ola_id}&level=C1&category=grammar"), &teacher).await;
+    assert_eq!(teachers["items"].as_array().unwrap().len(), 1, "the teacher sees it");
+
+    let (s, _) = app.patch(&format!("/v1/exercises/{id}"), &ola, json!({ "title": "My conditionals" })).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = app.post(&format!("/v1/exercises/{id}/assignments"), &ola, json!({ "student_ids": [piotr_id] })).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = app.delete(&format!("/v1/exercises/{id}"), &ola).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "not attempted yet");
+}
+
+#[sqlx::test]
+async fn importing_a_quiz_file(db: PgPool) {
+    let app = TestApp::new(db);
+    let teacher = app.teacher().await;
+    app.categories(&teacher).await;
+    let file = json!({
+        "schemaVersion": "1.0", "language": "en", "learnerL1": "pl",
+        "quizzes": [
+            {
+                "id": "cleft-c1", "title": "Cleft sentences", "topic": "cleft-sentences", "level": "C1",
+                "description": "It-clefts and wh-clefts.",
+                "questions": [{
+                    "id": "q1", "type": "multiple_choice", "skill": "wh-cleft",
+                    "prompt": "___ I really need right now is a long holiday.",
+                    "options": [{ "id": "a", "text": "That" }, { "id": "b", "text": "What" }],
+                    "correctOptionId": "b", "hint": "The gap stands for \"the thing that\".",
+                    "explanation": "Wh-clefts start with \"What\".", "l1Note": "Polish: \"To, czego…\""
+                }]
+            },
+            {
+                "id": "third-conditional", "title": "Third conditional", "topic": "conditionals", "level": "C1-C2",
+                "questions": [{
+                    "id": "q1", "type": "multiple_choice", "prompt": "If I ___, I would have come.",
+                    "options": [{ "id": "a", "text": "had known" }, { "id": "b", "text": "knew" }], "correctOptionId": "a"
+                }]
+            }
+        ]
+    });
+    let (s, _) = app
+        .post("/v1/exercises/import", &app.student(&teacher, "ola@example.com", json!({})).await.1, file.clone())
+        .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    let (s, result) = app.post("/v1/exercises/import?parent=grammar", &teacher, file.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{result}");
+    assert_eq!(
+        result,
+        json!({ "created": ["cleft-c1", "third-conditional"], "updated": [], "categories_created": ["cleft-sentences"] })
+    );
+
+    let (_, cleft) = app.get("/v1/exercises/cleft-c1", &teacher).await;
+    assert_eq!(cleft["category"]["path"], "Grammar › Cleft sentences");
+    assert_eq!((cleft["l1"].as_str(), cleft["level"].as_str()), (Some("pl"), Some("C1")));
+    assert_eq!(cleft["items"][0]["l1_note"], "Polish: \"To, czego…\"");
+    assert_eq!(cleft["items"][0]["correct_option_id"], "b");
+    let (_, third) = app.get("/v1/exercises/third-conditional", &teacher).await;
+    assert_eq!((third["level"].as_str(), third["level_max"].as_str()), (Some("C1"), Some("C2")));
+    assert_eq!(third["category"]["slug"], "conditionals", "existing category");
+    let (_, c2) = app.get("/v1/exercises?level=C2", &teacher).await;
+    assert_eq!(c2["items"].as_array().unwrap().len(), 1, "the C1–C2 range covers C2");
+
+    // Importing again updates; one bad quiz imports nothing.
+    let (_, result) = app.post("/v1/exercises/import", &teacher, file.clone()).await;
+    assert_eq!(result["updated"], json!(["cleft-c1", "third-conditional"]));
+    let mut bad = file;
+    bad["quizzes"][1]["questions"][0]["type"] = "matching".into();
+    bad["quizzes"][0]["id"] = "cleft-new".into();
+    let (s, err) = app.post("/v1/exercises/import", &teacher, bad).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(err["message"].as_str().unwrap().contains("third-conditional"), "{err}");
+    let (s, _) = app.get("/v1/exercises/cleft-new", &teacher).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
