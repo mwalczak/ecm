@@ -740,3 +740,59 @@ async fn teachers_promote_students_and_back(db: PgPool) {
     let (s, _) = set_role(Uuid::now_v7().to_string(), teacher.clone(), "teacher").await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
+
+#[sqlx::test]
+async fn teachers_share_links(db: PgPool) {
+    let app = TestApp::new(db);
+    let teacher = app.teacher().await;
+    let (_, student) = app.student(&teacher, "ola@example.com", json!({})).await;
+
+    let bbc = json!({ "url": "https://www.bbc.co.uk/learningenglish/", "title": "BBC Learning English",
+                      "description": "Short videos and grammar", "section": "Listening" });
+    let (s, link) = app.post("/v1/links", &teacher, bbc.clone()).await;
+    assert_eq!(s, StatusCode::CREATED, "{link}");
+    assert_eq!(link["shared_by"]["name"], "Ms Smith");
+    let (s, _) = app
+        .post("/v1/links", &teacher, json!({ "url": "https://dictionary.cambridge.org", "title": "Cambridge Dictionary", "section": "Dictionaries" }))
+        .await;
+    assert_eq!(s, StatusCode::CREATED);
+
+    // The same page, written differently, is already shared: the answer says by whom.
+    let (s, err) = app
+        .post(
+            "/v1/links",
+            &teacher,
+            json!({ "url": "http://BBC.co.uk/learningenglish#top", "title": "BBC", "section": "Other" }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(err["message"].as_str().unwrap().contains("by Ms Smith"), "{err}");
+    let (s, _) = app.post("/v1/links", &teacher, json!({ "url": "bbc.com", "title": "x", "section": "x" })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Listing: by section, and searching.
+    let (_, all) = app.get("/v1/links", &teacher).await;
+    let sections: Vec<&str> = all.as_array().unwrap().iter().map(|l| l["section"].as_str().unwrap()).collect();
+    assert_eq!(sections, ["Dictionaries", "Listening"]);
+    let (_, found) = app.get("/v1/links?q=grammar", &teacher).await;
+    assert_eq!(found.as_array().unwrap().len(), 1);
+    let (_, listening) = app.get("/v1/links?section=listening", &teacher).await;
+    assert_eq!(listening[0]["title"], "BBC Learning English");
+
+    // Editing and deleting; students have no access.
+    let id = link["id"].as_str().unwrap();
+    let (s, edited) =
+        app.patch(&format!("/v1/links/{id}"), &teacher, json!({ "section": "Videos", "description": "" })).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!((edited["section"].as_str(), &edited["description"]), (Some("Videos"), &Value::Null));
+    let (s, _) = app.get("/v1/links", &student).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = app.post("/v1/links", &student, bbc).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = app.delete(&format!("/v1/links/{id}"), &teacher).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, events) = app.get("/v1/events?entity=link", &teacher).await;
+    let actions: Vec<&str> =
+        events["items"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
+    assert_eq!(actions, ["link.deleted", "link.updated", "link.created", "link.created"]);
+}
