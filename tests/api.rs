@@ -8,9 +8,14 @@ use axum::{
 use ecm::{
     AppState, auth,
     events::Actor,
+    google::GoogleAuth,
     mail::{Mail, Mailer},
 };
 use http_body_util::BodyExt;
+use jsonwebtoken::{
+    Algorithm, EncodingKey, Header, encode,
+    jwk::{Jwk, JwkSet},
+};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use tower::ServiceExt;
@@ -24,12 +29,19 @@ struct TestApp {
 
 impl TestApp {
     fn new(db: PgPool) -> Self {
+        Self::with_registration(db, true)
+    }
+
+    /// With sign-in with Google, checked against the test key, and joining open or closed.
+    fn with_registration(db: PgPool, open_registration: bool) -> Self {
         let mails = Arc::new(Mutex::new(Vec::new()));
         let state = AppState {
             db,
             mailer: Arc::new(Mailer::Memory(mails.clone())),
             public_url: Some("https://ecm.test".to_owned()),
             rate_limiter: Arc::new(ecm::ratelimit::RateLimiter::new(0)),
+            google: Some(Arc::new(GoogleAuth::with_keys(CLIENT_ID.to_owned(), test_jwks()))),
+            open_registration,
         };
         Self { router: ecm::app(state.clone()), state, mails }
     }
@@ -102,6 +114,40 @@ impl TestApp {
             .await;
         assert_eq!(s, StatusCode::CREATED, "{c}");
     }
+}
+
+const CLIENT_ID: &str = "test-client.apps.googleusercontent.com";
+/// Stands in for Google's signing key.
+const TEST_KEY: &[u8] = include_bytes!("fixtures/test-google-key.pem");
+
+fn test_jwks() -> JwkSet {
+    let key = EncodingKey::from_rsa_pem(TEST_KEY).unwrap();
+    let mut jwk = Jwk::from_encoding_key(&key, Algorithm::RS256).unwrap();
+    jwk.common.key_id = Some("test-kid".to_owned());
+    JwkSet { keys: vec![jwk] }
+}
+
+/// A Google ID token for `email`, signed with the test key; `changes` overrides claims.
+fn id_token(email: &str, changes: Value) -> String {
+    let now = chrono::Utc::now().timestamp();
+    let mut claims = json!({
+        "iss": "https://accounts.google.com", "aud": CLIENT_ID, "sub": format!("google-{email}"),
+        "email": email, "email_verified": true, "name": "Ola Nowak", "iat": now, "exp": now + 3600,
+    });
+    for (k, v) in changes.as_object().unwrap() {
+        claims[k] = v.clone();
+    }
+    let mut header = Header::new(Algorithm::RS256);
+    header.kid = Some("test-kid".to_owned());
+    encode(&header, &claims, &EncodingKey::from_rsa_pem(TEST_KEY).unwrap()).unwrap()
+}
+
+/// A token for `email` carrying the signature of a token for someone else.
+fn forged(email: &str) -> String {
+    let real = id_token("someone@example.com", json!({}));
+    let wanted = id_token(email, json!({}));
+    let (signature, payload) = (real.rsplit('.').next().unwrap(), wanted.rsplit_once('.').unwrap().0);
+    format!("{payload}.{signature}")
 }
 
 /// The key in a welcome e-mail.
@@ -511,4 +557,108 @@ async fn importing_a_quiz_file(db: PgPool) {
     assert!(err["message"].as_str().unwrap().contains("third-conditional"), "{err}");
     let (s, _) = app.get("/v1/exercises/cleft-new", &teacher).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test]
+async fn sign_in_with_google(db: PgPool) {
+    let app = TestApp::new(db);
+    let (s, config) = app.call(Method::GET, "/v1/auth/config", None, None).await;
+    assert_eq!((s, config), (StatusCode::OK, json!({ "google_client_id": CLIENT_ID })));
+    let sign_in = |token: String| app.call(Method::POST, "/v1/auth/google", None, Some(json!({ "id_token": token })));
+
+    // The teacher, by e-mail in any letter case.
+    let teacher = app.teacher().await;
+    let (s, body) = sign_in(id_token("Teacher@Example.com", json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!((body["me"]["role"].as_str(), body["me"]["name"].as_str()), (Some("teacher"), Some("Ms Smith")));
+    assert_eq!(body["key"]["name"], "web sign-in");
+    let expires: chrono::DateTime<chrono::Utc> = body["key"]["expires_at"].as_str().unwrap().parse().unwrap();
+    assert!(expires > chrono::Utc::now() + chrono::TimeDelta::days(29));
+    let (s, me) = app.get("/v1/me", body["key"]["key"].as_str().unwrap()).await;
+    assert_eq!((s, me["role"].as_str()), (StatusCode::OK, Some("teacher")));
+
+    // A student the teacher added keeps their profile.
+    let (ola_id, _) = app.student(&teacher, "ola@example.com", json!({ "name": "Ola", "level": "B2" })).await;
+    let (s, body) = sign_in(id_token("ola@example.com", json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["me"]["id"], ola_id.as_str());
+    assert_eq!((body["me"]["name"].as_str(), body["me"]["level"].as_str()), (Some("Ola"), Some("B2")));
+    let key = body["key"]["key"].as_str().unwrap().to_owned();
+    let key_id = body["key"]["id"].as_str().unwrap().to_owned();
+    let (_, keys) = app.get("/v1/me/keys", &key).await;
+    let listed = keys.as_array().unwrap().iter().find(|k| k["id"] == key_id.as_str()).unwrap();
+    assert!(listed["expires_at"].is_string());
+    assert!(keys.as_array().unwrap().iter().any(|k| k["expires_at"].is_null()), "the welcome key doesn't expire");
+
+    // Signing out revokes the key.
+    let (s, _) = app.delete(&format!("/v1/keys/{key_id}"), &key).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _) = app.get("/v1/me", &key).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // Someone new joins as a student, named after their Google account; signing in again finds them.
+    let (s, body) = sign_in(id_token("new@gmail.com", json!({ "name": "Nowy Uczeń" }))).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(body["me"]["role"], "student");
+    assert_eq!(body["me"]["name"], "Nowy Uczeń");
+    assert!(body["me"].get("level").is_none());
+    let new_id = body["me"]["id"].as_str().unwrap().to_owned();
+    let (s, me) = app.get("/v1/students/me", body["key"]["key"].as_str().unwrap()).await;
+    assert_eq!((s, me["id"].as_str()), (StatusCode::OK, Some(new_id.as_str())));
+    let (_, again) = sign_in(id_token("NEW@gmail.com", json!({}))).await;
+    assert_eq!(again["me"]["id"], new_id.as_str());
+    let (_, events) = app.get("/v1/events?action=user.created", &teacher).await;
+    let created = events["items"].as_array().unwrap().iter().find(|e| e["entity_id"] == new_id.as_str()).unwrap();
+    assert_eq!(created["changes"]["via"], "google");
+
+    // An expired key stops working.
+    sqlx::query("UPDATE api_keys SET expires_at = now() - interval '1 minute' WHERE user_id = $1")
+        .bind(Uuid::parse_str(&new_id).unwrap())
+        .execute(&app.state.db)
+        .await
+        .unwrap();
+    let (s, _) = app.get("/v1/me", body["key"]["key"].as_str().unwrap()).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // Tokens that must be refused.
+    let hour_ago = chrono::Utc::now().timestamp() - 3600;
+    for (token, why) in [
+        (id_token("ola@example.com", json!({ "aud": "another-app" })), "another app"),
+        (id_token("ola@example.com", json!({ "exp": hour_ago })), "expired"),
+        (id_token("ola@example.com", json!({ "email_verified": false })), "verified"),
+        (id_token("ola@example.com", json!({ "iss": "https://evil.example.com" })), "Google"),
+        (forged("ola@example.com"), "signature"),
+        ("not a token".to_owned(), "JWT"),
+    ] {
+        let (s, body) = sign_in(token).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED, "{why}: {body}");
+        assert!(body["message"].as_str().unwrap().contains(why), "{why}: {body}");
+    }
+}
+
+#[sqlx::test]
+async fn closed_registration(db: PgPool) {
+    let app = TestApp::with_registration(db, false);
+    let teacher = app.teacher().await;
+    app.student(&teacher, "ola@example.com", json!({})).await;
+    let sign_in = |email: &str| {
+        app.call(Method::POST, "/v1/auth/google", None, Some(json!({ "id_token": id_token(email, json!({})) })))
+    };
+    let (s, body) = sign_in("stranger@gmail.com").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert!(body["message"].as_str().unwrap().contains("ask your teacher"), "{body}");
+    let (s, _) = sign_in("ola@example.com").await;
+    assert_eq!(s, StatusCode::OK, "known users still sign in");
+}
+
+#[sqlx::test]
+async fn google_sign_in_off(db: PgPool) {
+    let mut app = TestApp::new(db);
+    app.state.google = None;
+    app.router = ecm::app(app.state.clone());
+    let (s, config) = app.call(Method::GET, "/v1/auth/config", None, None).await;
+    assert_eq!((s, config), (StatusCode::OK, json!({ "google_client_id": null })));
+    let token = id_token("ola@example.com", json!({}));
+    let (s, body) = app.call(Method::POST, "/v1/auth/google", None, Some(json!({ "id_token": token }))).await;
+    assert_eq!((s, body["error"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")));
 }

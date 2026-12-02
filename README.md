@@ -15,8 +15,8 @@ Rust · Axum · SQLx · Postgres 17 · a small distroless image. Same foundation
 
 | | |
 |---|---|
-| **Users** | `teacher` (manages students, categories, exercises; assigns and reviews) or `student`. For now there is one teacher, set with `TEACHER_EMAILS`, who adds students. Sign-in with Google comes later. |
-| **Keys** | `Authorization: Bearer ecm_u_…`. Only their SHA-256 is stored. Everyone can create more keys (one per AI agent) and revoke their own. Each key is rate limited (`RATE_LIMIT_PER_MINUTE`). |
+| **Users** | `teacher` (manages students, categories, exercises; assigns and reviews) or `student`. There is one teacher, set with `TEACHER_EMAILS`, who adds students. People can also sign in with Google in the web app: known users by their e-mail, and anyone else joins as a new student (unless `OPEN_REGISTRATION=false`). |
+| **Keys** | `Authorization: Bearer ecm_u_…`. Only their SHA-256 is stored. People get their first key by e-mail when the teacher adds them, or by signing in with Google (`POST /v1/auth/google`), which gives a "web sign-in" key that expires after 30 days (`expires_at`); signing out revokes it. Everyone can create more keys (one per AI agent; these don't expire) and revoke their own. Each key is rate limited (`RATE_LIMIT_PER_MINUTE`). |
 | **Students** | `level` (CEFR A1–C2, set by the teacher), `native_language` (e.g. `pl`), `goals`, and the teacher's `notes` (never shown to the student). Students see and edit only themselves (`/v1/students/me`); they can't change their level. |
 | **Categories** | The teacher's tree: Grammar › Conditionals, Vocabulary › Work, Listening… Each has a `slug` (used by agents and imports), a position among its siblings, and `levels`: what it covers at each CEFR level, e.g. `{"B1": "First and second conditional", "C1": "Mixed conditionals, inversion"}`. |
 | **Exercises** | A set of items in a category, at a `level` or a range (`level`–`level_max`, e.g. C1–C2), with an optional `passage` (reading text, transcript), `media_url`, and `rationale` (why it was made). Items are `multiple_choice` (options + `correct_option_id`), `gap_fill` (accepted `answers`) or `open` (graded by the teacher), each with a `skill`, `hint`, `explanation` and an `l1_note` for speakers of the exercise's `l1`. |
@@ -39,6 +39,7 @@ Rust · Axum · SQLx · Postgres 17 · a small distroless image. Same foundation
 
 | | |
 |---|---|
+| `GET /v1/auth/config` · `POST /v1/auth/google` | Sign-in with Google for web apps (no key needed) |
 | `GET /v1/me` · `GET/POST /v1/me/keys` · `DELETE /v1/keys/{id}` | The caller and their keys |
 | `GET/POST /v1/students` · `GET/PATCH/DELETE /v1/students/{id}` · `GET/POST /v1/students/{id}/keys` | Students (`{id}` may be `me`) |
 | `GET /v1/students/{id}/context` · `…/progress` · `…/mistakes` | A student's learning history |
@@ -125,6 +126,9 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings
 | `MAIL_FROM` | Default `ECM <SMTP_USERNAME>` |
 | `RATE_LIMIT_PER_MINUTE` | Requests per key per minute (bursts up to it, refilled evenly), default `600`; `0` turns it off. Beyond it: 429 with `Retry-After` |
 
+| `GOOGLE_CLIENT_ID` | OAuth client ID for sign-in with Google (see below). Without it, `POST /v1/auth/google` answers 503 and `GET /v1/auth/config` returns `null` |
+| `OPEN_REGISTRATION` | `true` (default): someone unknown who signs in with Google joins as a student. `false`: only users the teacher added (403 for others) |
+
 Without SMTP, e-mails are only logged; their bodies (which can contain keys) appear only at `RUST_LOG=debug`.
 
 ## Deployment
@@ -152,9 +156,29 @@ Repository settings → Secrets and variables → Actions:
 | `API_HOST` | e.g. `ecm.walczaki.com`, with DNS pointing at the VPS |
 | `SMTP_USERNAME` | e.g. `you@gmail.com` |
 | `SMTP_HOST`, `MAIL_FROM` | Optional; default `smtp.gmail.com` and `ECM <SMTP_USERNAME>` |
+| `GOOGLE_CLIENT_ID` | Optional; turns on sign-in with Google (it isn't secret) |
+| `OPEN_REGISTRATION` | Optional; `false` closes joining with Google to people the teacher hasn't added. Default `true` |
 
 For Gmail as the SMTP server, create an app password at https://myaccount.google.com/apppasswords (2-Step
 Verification must be on) and use its 16 letters, without spaces, as `SMTP_PASSWORD`.
+
+### Sign-in with Google
+
+In [Google Cloud Console](https://console.cloud.google.com/), in a project of your choice, open **Google Auth
+Platform**:
+
+1. **Branding**: app name (e.g. ECM) and support e-mail. **Audience**: External, then **Publish app** (while it is in
+   Testing, only the listed test users can sign in). The default scopes (`openid`, `email`, `profile`) are all ECM
+   needs, so Google doesn't need to verify the app.
+2. **Clients → Create client**: type **Web application**. **Authorized JavaScript origins**: the web app's origin,
+   e.g. `https://<WEB_HOST>`, and `http://localhost:5173` for development. No redirect URIs; the client secret isn't
+   used.
+3. Copy the client ID (`….apps.googleusercontent.com`) into the repository variable `GOOGLE_CLIENT_ID` (or `.env`
+   locally) and deploy.
+
+The web app reads the client ID from `GET /v1/auth/config`, shows Google's button, and posts the returned ID token to
+`POST /v1/auth/google`. ECM checks its signature against Google's published keys (cached per their `Cache-Control`),
+the issuer, the audience (`GOOGLE_CLIENT_ID`), the expiry and that the e-mail is verified.
 
 The first deploy creates your teacher account and e-mails you its key. Without e-mail, create one on the server:
 
@@ -163,7 +187,3 @@ kubectl -n ecm exec deploy/api -- /ecm create-key you@example.com --teacher
 ```
 
 If the pod cannot pull the image, make the `ecm` package public under GitHub → Packages → ecm → Package settings.
-
-## Not yet
-
-- Sign-in with Google, so students can register and join on their own.

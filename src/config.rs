@@ -12,6 +12,10 @@ pub struct Config {
     pub mail_from: String,
     /// Requests per key per minute; 0 turns limiting off.
     pub rate_limit_per_minute: u32,
+    /// OAuth client ID for sign-in with Google; without it, Google sign-in is off.
+    pub google_client_id: Option<String>,
+    /// Whether people unknown to ECM can join as students by signing in with Google. Default `true`.
+    pub open_registration: bool,
 }
 
 impl Config {
@@ -29,6 +33,15 @@ impl Config {
                 .transpose()
                 .context("RATE_LIMIT_PER_MINUTE")?
                 .unwrap_or(600),
+            google_client_id: var("GOOGLE_CLIENT_ID"),
+            open_registration: var("OPEN_REGISTRATION")
+                .map(|v| match v.trim().to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" | "on" => Ok(true),
+                    "false" | "0" | "no" | "off" => Ok(false),
+                    _ => Err(anyhow::anyhow!("OPEN_REGISTRATION must be true or false, not {v:?}")),
+                })
+                .transpose()?
+                .unwrap_or(true),
             mail_from: var("MAIL_FROM")
                 .or_else(|| var("SMTP_USERNAME").map(|u| format!("ECM <{u}>")))
                 .unwrap_or_else(|| "ECM <ecm@localhost>".to_owned()),

@@ -30,11 +30,14 @@ pub struct Me {
 /// Who am I.
 #[utoipa::path(get, operation_id = "getMe", path = "/v1/me", tag = "me", responses((status = 200, body = Me)))]
 pub async fn me(State(state): State<AppState>, principal: Principal) -> ApiResult<Json<Me>> {
-    let me = sqlx::query_as("SELECT id, email, name, role, level, native_language, goals FROM users WHERE id = $1")
-        .bind(principal.id)
-        .fetch_one(&state.db)
-        .await?;
-    Ok(Json(me))
+    Ok(Json(load_me(&state.db, principal.id).await?))
+}
+
+pub async fn load_me(db: impl sqlx::PgExecutor<'_>, id: Uuid) -> sqlx::Result<Me> {
+    sqlx::query_as("SELECT id, email, name, role, level, native_language, goals FROM users WHERE id = $1")
+        .bind(id)
+        .fetch_one(db)
+        .await
 }
 
 /// List my keys.

@@ -3,6 +3,7 @@ pub mod config;
 pub mod error;
 pub mod events;
 pub mod extract;
+pub mod google;
 pub mod items;
 pub mod mail;
 pub mod models;
@@ -25,6 +26,10 @@ pub struct AppState {
     pub public_url: Option<String>,
     /// Requests per key per minute.
     pub rate_limiter: Arc<ratelimit::RateLimiter>,
+    /// Sign-in with Google; `None` when `GOOGLE_CLIENT_ID` is not set.
+    pub google: Option<Arc<google::GoogleAuth>>,
+    /// Whether unknown Google users join as students (`OPEN_REGISTRATION`).
+    pub open_registration: bool,
 }
 
 /// Makes the configured e-mails teachers, creating their users if needed. A teacher who never had a key gets one by

@@ -18,6 +18,9 @@ Send `Authorization: Bearer <key>` on every request. Who you act for depends on 
 
 Start with `GET /v1/me`: `role` tells you which one you have.
 
+People get a key by e-mail when the teacher adds them, or by signing in with Google in the web app; for an agent,
+create a separate key with `POST /v1/me/keys` (web sign-in keys expire after 30 days, agent keys don't).
+
 ## 1. Read the student
 
 ```

@@ -13,19 +13,23 @@ pub type ApiResult<T> = Result<T, ApiError>;
 pub enum ApiError {
     BadRequest(String),
     Unauthorized,
+    /// A credential other than an API key (e.g. a Google ID token) was refused.
+    InvalidCredential(String),
     Forbidden(String),
     NotFound(String),
     Conflict(String),
     /// Seconds until the key may call again.
     TooManyRequests(u64),
+    /// A feature that is not configured on this server.
+    Unavailable(String),
     Internal(anyhow::Error),
 }
 
 /// Every error response has this shape.
 #[derive(Serialize, ToSchema)]
 pub struct ErrorBody {
-    /// Machine-readable code: `bad_request`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `rate_limited`
-    /// or `internal`.
+    /// Machine-readable code: `bad_request`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `rate_limited`,
+    /// `unavailable` or `internal`.
     pub error: &'static str,
     pub message: String,
 }
@@ -54,6 +58,7 @@ impl IntoResponse for ApiError {
                 "unauthorized",
                 "missing or invalid API key; send `Authorization: Bearer <key>`".to_owned(),
             ),
+            Self::InvalidCredential(m) => (StatusCode::UNAUTHORIZED, "unauthorized", m),
             Self::Forbidden(m) => (StatusCode::FORBIDDEN, "forbidden", m),
             Self::NotFound(m) => (StatusCode::NOT_FOUND, "not_found", m),
             Self::Conflict(m) => (StatusCode::CONFLICT, "conflict", m),
@@ -65,6 +70,7 @@ impl IntoResponse for ApiError {
                 return (StatusCode::TOO_MANY_REQUESTS, [(header::RETRY_AFTER, secs.to_string())], Json(body))
                     .into_response();
             }
+            Self::Unavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable", m),
             Self::Internal(e) => {
                 tracing::error!(error = ?e, "internal error");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error".to_owned())

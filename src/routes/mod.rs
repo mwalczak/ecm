@@ -1,5 +1,6 @@
 mod assignments;
 mod attempts;
+mod auth;
 mod categories;
 mod events;
 mod exercises;
@@ -36,7 +37,8 @@ level, writes or imports exercises, and assigns them to **students**. Students s
 gap-fill answers are graded at once; open answers wait for the teacher. Every answer is kept, so the history of a \
 student's mistakes can shape the next lesson.\n\n\
 Authenticate every `/v1` request with `Authorization: Bearer <key>`. Teachers and students both have keys and can \
-create more, e.g. one per AI agent. An agent with a teacher's key prepares and assigns exercises for any student; \
+create more, e.g. one per AI agent. People get their first key by e-mail when the teacher adds them, or by signing \
+in with Google in the web app (`POST /v1/auth/google`), which also lets new students join. An agent with a teacher's key prepares and assigns exercises for any student; \
 with a student's key, it prepares exercises for that student only. Each key can make `RATE_LIMIT_PER_MINUTE` \
 requests a minute (600 by default); beyond that the API answers 429 with `Retry-After`.\n\n\
 Agents: start with `GET /v1/students/{id}/context` (`me` for students) and read `/skills/ecm-lesson-prep/SKILL.md`.",
@@ -44,6 +46,7 @@ Agents: start with `GET /v1/students/{id}/context` (`me` for students) and read 
     modifiers(&BearerAuth),
     security(("api_key" = [])),
     tags(
+        (name = "auth", description = "Signing in with Google, for web apps. No key needed"),
         (name = "me", description = "The caller and their keys"),
         (name = "students", description = "Students and their profiles. Students see and edit only themselves"),
         (name = "learning", description = "A student's progress and mistakes, and the context an agent needs to prepare the next lesson"),
@@ -69,6 +72,8 @@ impl Modify for BearerAuth {
 
 fn api_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .routes(routes!(auth::config))
+        .routes(routes!(auth::google))
         .routes(routes!(me::me))
         .routes(routes!(me::list_keys, me::create_key))
         .routes(routes!(me::revoke_key))
@@ -101,7 +106,8 @@ fn api_router() -> OpenApiRouter<AppState> {
 pub fn openapi(public_url: Option<&str>) -> utoipa::openapi::OpenApi {
     let (_, mut doc) = api_router().split_for_parts();
     doc.servers = Some(vec![utoipa::openapi::Server::new(public_url.unwrap_or("/"))]);
-    // Every operation needs a key. Responses declared without a description get the standard one for their status.
+    // Every operation needs a key, except those declared with `security(())`. Responses declared without a description
+    // get the standard one for their status.
     let unauthorized = ResponseBuilder::new()
         .description("Missing or invalid API key")
         .content("application/json", Content::new(Some(Ref::from_schema_name("ErrorBody"))))
@@ -113,8 +119,11 @@ pub fn openapi(public_url: Option<&str>) -> utoipa::openapi::OpenApi {
     for item in doc.paths.paths.values_mut() {
         let operations = [&mut item.get, &mut item.post, &mut item.put, &mut item.patch, &mut item.delete];
         for operation in operations.into_iter().flatten() {
-            operation.responses.responses.entry("401".to_owned()).or_insert_with(|| unauthorized.clone().into());
-            operation.responses.responses.entry("429".to_owned()).or_insert_with(|| rate_limited.clone().into());
+            let public = operation.security.as_ref().is_some_and(|s| s.iter().all(|r| r == &Default::default()));
+            if !public {
+                operation.responses.responses.entry("401".to_owned()).or_insert_with(|| unauthorized.clone().into());
+                operation.responses.responses.entry("429".to_owned()).or_insert_with(|| rate_limited.clone().into());
+            }
             for (status, response) in operation.responses.responses.iter_mut() {
                 if let RefOr::T(response) = response
                     && response.description.is_empty()

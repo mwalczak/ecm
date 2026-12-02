@@ -71,11 +71,14 @@ jobs:
           SMTP_USERNAME: ${{ vars.SMTP_USERNAME }}
           SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
           MAIL_FROM: ${{ vars.MAIL_FROM }}
+          GOOGLE_CLIENT_ID: ${{ vars.GOOGLE_CLIENT_ID }}
+          OPEN_REGISTRATION: ${{ vars.OPEN_REGISTRATION || 'true' }}
         run: |
           # k8s.yaml starts with the Namespace, so apply creates it before the Secret below.
           {
             sed -e "s|IMAGE_PLACEHOLDER|${IMAGE}:${TAG}|" -e "s|DEPLOY_ID_PLACEHOLDER|\"${SHA}-${GITHUB_RUN_ID}\"|" \
-                -e "s|HOST_PLACEHOLDER|${API_HOST}|g" k8s.yaml
+                -e "s|HOST_PLACEHOLDER|${API_HOST}|g" -e "s|GOOGLE_CLIENT_ID_PLACEHOLDER|${GOOGLE_CLIENT_ID}|" \
+                -e "s|OPEN_REGISTRATION_PLACEHOLDER|${OPEN_REGISTRATION}|" k8s.yaml
             echo '---'
             kubectl create secret generic ecm --namespace ecm --dry-run=client -o yaml \
               --from-literal=POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \

@@ -1,7 +1,7 @@
 //! API keys and the authenticated caller.
 //!
 //! Keys are random 24-byte tokens, `ecm_u_…`. Only their SHA-256 is stored. Every user, teacher or student, can
-//! create keys for their own AI agents.
+//! create keys for their own AI agents. Keys from signing in to the web app (with Google) expire; others don't.
 use axum::{extract::FromRequestParts, http::request::Parts};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -27,6 +27,8 @@ pub struct ApiKey {
     pub created_at: DateTime<Utc>,
     pub last_used_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
+    /// When the key stops working; `null` for keys that don't expire. Web sign-in keys last 30 days.
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// A newly created key. Store `key` now: it cannot be retrieved later.
@@ -42,27 +44,41 @@ pub fn hash_key(key: &str) -> Vec<u8> {
     Sha256::digest(key.as_bytes()).to_vec()
 }
 
-/// Creates a key and logs it (never the key itself, only its prefix).
+/// Creates a key that doesn't expire and logs it (never the key itself, only its prefix).
 pub async fn create_key(
     db: &mut PgConnection,
     user_id: Uuid,
     name: Option<&str>,
     actor: Actor,
 ) -> sqlx::Result<NewApiKey> {
+    create_expiring_key(db, user_id, name, None, actor).await
+}
+
+/// Creates a key, expiring at `expires_at` if given, and logs it.
+pub async fn create_expiring_key(
+    db: &mut PgConnection,
+    user_id: Uuid,
+    name: Option<&str>,
+    expires_at: Option<DateTime<Utc>>,
+    actor: Actor,
+) -> sqlx::Result<NewApiKey> {
     let key = format!("ecm_u_{}", hex::encode(rand::random::<[u8; 24]>()));
     let info = sqlx::query_as::<_, ApiKey>(
-        "INSERT INTO api_keys (id, user_id, name, prefix, hash) VALUES ($1, $2, $3, $4, $5)
-         RETURNING id, name, prefix, created_at, last_used_at, revoked_at",
+        "INSERT INTO api_keys (id, user_id, name, prefix, hash, expires_at) VALUES ($1, $2, $3, $4, $5, $6)
+         RETURNING id, name, prefix, created_at, last_used_at, revoked_at, expires_at",
     )
     .bind(Uuid::now_v7())
     .bind(user_id)
     .bind(name)
     .bind(&key[..12])
     .bind(hash_key(&key))
+    .bind(expires_at)
     .fetch_one(&mut *db)
     .await?;
     Event::new("key.created", "key", info.id)
-        .changes(serde_json::json!({ "user_id": user_id, "prefix": info.prefix, "name": info.name }))
+        .changes(serde_json::json!({
+            "user_id": user_id, "prefix": info.prefix, "name": info.name, "expires_at": info.expires_at,
+        }))
         .record(&mut *db, actor)
         .await?;
     Ok(NewApiKey { key, info })
@@ -70,7 +86,7 @@ pub async fn create_key(
 
 pub async fn list_keys(db: impl PgExecutor<'_>, user_id: Uuid) -> sqlx::Result<Vec<ApiKey>> {
     sqlx::query_as(
-        "SELECT id, name, prefix, created_at, last_used_at, revoked_at FROM api_keys WHERE user_id = $1
+        "SELECT id, name, prefix, created_at, last_used_at, revoked_at, expires_at FROM api_keys WHERE user_id = $1
          ORDER BY created_at",
     )
     .bind(user_id)
@@ -122,7 +138,7 @@ impl FromRequestParts<AppState> for Principal {
         let found = sqlx::query_as::<_, KeyLookup>(
             "SELECT k.id AS key_id, k.last_used_at, u.id, u.email, u.name, u.role
              FROM api_keys k JOIN users u ON u.id = k.user_id
-             WHERE k.hash = $1 AND k.revoked_at IS NULL",
+             WHERE k.hash = $1 AND k.revoked_at IS NULL AND (k.expires_at IS NULL OR k.expires_at > now())",
         )
         .bind(hash_key(key))
         .fetch_optional(&state.db)

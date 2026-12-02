@@ -48,7 +48,12 @@ async fn serve() -> Result<()> {
         mailer: Arc::new(Mailer::from_config(config.smtp.as_ref(), &config.mail_from)?),
         public_url: config.public_url.clone(),
         rate_limiter: Arc::new(ecm::ratelimit::RateLimiter::new(config.rate_limit_per_minute)),
+        google: config.google_client_id.clone().map(ecm::google::GoogleAuth::new).transpose()?.map(Arc::new),
+        open_registration: config.open_registration,
     };
+    if state.google.is_none() {
+        tracing::info!("GOOGLE_CLIENT_ID is not set; sign-in with Google is off");
+    }
     ecm::ensure_teachers(&state, &config.teacher_emails).await?;
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", config.port)).await?;
     tracing::info!(port = config.port, "listening");
