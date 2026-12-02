@@ -127,7 +127,43 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings
 
 Without SMTP, e-mails are only logged; their bodies (which can contain keys) appear only at `RUST_LOG=debug`.
 
+## Deployment
+
+Pushes to `main` run CI. When CI passes, **Build and deploy** pushes the image to GHCR and applies `k8s.yaml` to k3s
+over SSH (namespace `ecm`: Postgres StatefulSet, API Deployment, Traefik Ingress with a cert-manager certificate).
+The API keeps nothing on disk, so deploys roll over without downtime. Back up the Postgres volume.
+
+Every Monday at 03:37 UTC the workflow also rebuilds `main` from scratch (newest base images, Alpine packages and
+Rust toolchain, no layer cache) and deploys it, so security fixes land without a code change. Images are tagged
+`<commit>-<run number>`, so each rebuild is pulled. GitHub pauses scheduled workflows after 60 days without commits;
+re-enable it under Actions. Run **Build and deploy** by hand to rebuild at any time.
+
+Repository settings → Secrets and variables → Actions:
+
+| Secret | |
+|---|---|
+| `VPS_HOST`, `VPS_SSH_KEY` | As for the other projects |
+| `POSTGRES_PASSWORD` | e.g. `openssl rand -hex 24`. It is set when the database is first created, so don't change it later. |
+| `TEACHER_EMAILS` | Your e-mail (kept as a secret so it stays out of the repository) |
+| `SMTP_PASSWORD` | Gmail app password. Empty turns e-mail off. |
+
+| Variable | |
+|---|---|
+| `API_HOST` | e.g. `ecm.walczaki.com`, with DNS pointing at the VPS |
+| `SMTP_USERNAME` | e.g. `you@gmail.com` |
+| `SMTP_HOST`, `MAIL_FROM` | Optional; default `smtp.gmail.com` and `ECM <SMTP_USERNAME>` |
+
+For Gmail as the SMTP server, create an app password at https://myaccount.google.com/apppasswords (2-Step
+Verification must be on) and use its 16 letters, without spaces, as `SMTP_PASSWORD`.
+
+The first deploy creates your teacher account and e-mails you its key. Without e-mail, create one on the server:
+
+```sh
+kubectl -n ecm exec deploy/api -- /ecm create-key you@example.com --teacher
+```
+
+If the pod cannot pull the image, make the `ecm` package public under GitHub → Packages → ecm → Package settings.
+
 ## Not yet
 
 - Sign-in with Google, so students can register and join on their own.
-- Deployment (k8s manifest and deploy workflow, as in PMO).
