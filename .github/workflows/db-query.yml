@@ -1,0 +1,51 @@
+name: Database query
+
+# Runs SQL against the production database, over the same SSH access as deploys, and prints the result in this
+# run's log. Read-only unless "write" is ticked; one transaction, rolled back on any error; 30 s per statement.
+# Started by hand (Actions → Database query → Run workflow) or by an agent with write access to the repository.
+on:
+  workflow_dispatch:
+    inputs:
+      sql:
+        description: SQL to run
+        required: true
+        type: string
+      write:
+        description: Allow changes (otherwise the transaction is read-only)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: db-query
+  cancel-in-progress: false
+
+jobs:
+  query:
+    # Results are printed in the log, which anyone can read on a public repository: run only while it is private.
+    if: github.event.repository.private
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.VPS_SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -H "${{ secrets.VPS_HOST }}" >> ~/.ssh/known_hosts
+
+      - name: Run
+        env:
+          # Inputs go through the environment and stdin, never into the shell command itself.
+          SQL: ${{ inputs.sql }}
+          WRITE: ${{ inputs.write }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+        run: |
+          {
+            # psql -1 wraps everything in one transaction; these settings apply to it.
+            [ "$WRITE" = true ] || echo 'SET TRANSACTION READ ONLY;'
+            echo "SET LOCAL statement_timeout = '30s';"
+            printf '%s\n' "$SQL"
+          } | ssh "debian@$VPS_HOST" \
+            'KUBECONFIG=$HOME/.kube/config kubectl -n ecm exec -i postgres-0 -- psql -U ecm -d ecm -1 -v ON_ERROR_STOP=1 -P pager=off'
