@@ -28,7 +28,7 @@ pub struct Category {
     pub name: String,
     pub description: Option<String>,
     /// What the category covers at each CEFR level.
-    #[schema(value_type = Object, example = json!({"B1": "First and second conditional", "C1": "Mixed conditionals, inversion (Had I known…)"}))]
+    #[schema(value_type = BTreeMap<String, String>, example = json!({"B1": "First and second conditional", "C1": "Mixed conditionals, inversion (Had I known…)"}))]
     pub levels: BTreeMap<Level, String>,
     /// Order among siblings, ascending.
     pub position: i32,
@@ -213,7 +213,7 @@ pub struct CreateCategory {
     /// Default: made from the name.
     pub slug: Option<String>,
     pub description: Option<String>,
-    #[schema(value_type = Object, example = json!({"B2": "Form and use", "C1": "Mixed with second conditional"}))]
+    #[schema(value_type = BTreeMap<String, String>, example = json!({"B2": "Form and use", "C1": "Mixed with second conditional"}))]
     #[serde(default)]
     pub levels: BTreeMap<String, String>,
     pub position: Option<i32>,
@@ -307,7 +307,7 @@ pub struct UpdateCategory {
     /// An empty string clears it.
     pub description: Option<String>,
     /// Replaces all level descriptions.
-    #[schema(value_type = Option<Object>)]
+    #[schema(value_type = Option<BTreeMap<String, String>>)]
     pub levels: Option<BTreeMap<String, String>>,
     pub position: Option<i32>,
 }
