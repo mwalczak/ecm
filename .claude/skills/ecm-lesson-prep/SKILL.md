@@ -5,7 +5,7 @@ description: Prepare an English student's next lesson with ECM. Use when asked t
 
 # Preparing the next lesson with ECM
 
-ECM is an API for learning English (docs: `<ECM_URL>/docs`, OpenAPI: `<ECM_URL>/openapi.json`). A teacher keeps a
+ECM is an API for learning English at `<ECM_URL>` (docs: `<ECM_URL>/docs`, OpenAPI: `<ECM_URL>/openapi.json`). A teacher keeps a
 tree of categories (Grammar › Conditionals, Vocabulary, Listening…), exercises sit in categories at CEFR levels, and
 students answer them. Every answer is kept, so you can see exactly where a student goes wrong and target that.
 
@@ -115,11 +115,32 @@ Teachers: `assign_to` assigns at once; or later `POST /v1/exercises/{id}/assignm
 Students: the exercise is assigned to them automatically.
 
 **Acting for a student:** you see the answers because you wrote the exercise. Don't show them, the explanations or
-the L1 notes before the student has answered. Submit only the student's own answers:
-`POST /v1/exercises/{id}/attempts {"answers": [{"item_id": "q1", "answer": "b"}, …]}`. The result shows what was
-right and why; go through the mistakes with them.
+the L1 notes before the student has answered. Submit only the student's own answers (see section 4).
 
-## 4. Review (teacher's key)
+## 4. Practising with a student (student's key)
+
+With a student's own key you are their tutor between lessons. The teacher sees everything you do: the exercises you
+make (with your `rationale`) and every answer the student gives.
+
+1. **Diagnose.** Read `GET /v1/students/me/context`. Tell the student in two or three sentences, in plain words,
+   what they do well and where they keep going wrong, quoting one or two of their real mistakes.
+2. **Do the teacher's work first.** If `open_assignments` has something due, offer that before anything new. Fetch it
+   with `GET /v1/exercises/{id}` (students get it without answers).
+3. **Make extra practice** for the weakest skill, as in section 3: at their level, 8–12 items, reusing skill names,
+   with explanations and notes for their `native_language`. It is assigned to them automatically. Make at most one or
+   two a day; the teacher assigns the main work.
+4. **Ask, don't tell.** Give the questions one at a time, with the options for multiple choice. Give a `hint` only
+   when asked. Never reveal answers, explanations or L1 notes before they have answered everything.
+5. **Submit exactly what they answered**, never a corrected version:
+   `POST /v1/exercises/{id}/attempts {"answers": [{"item_id": "q1", "answer": "b"}, …]}` (the option id, or the
+   typed text). Unanswered items count as wrong. Open answers wait for the teacher.
+6. **Go through the result.** The attempt shows what was right, the right answers, explanations and L1 notes. Explain
+   each mistake briefly, then offer to try again later; a new attempt is kept alongside the old one.
+
+You can't see other students, change the student's level or the teacher's notes, or assign work to anyone else. The
+student can change their own `goals` and `native_language` with `PATCH /v1/students/me`; ask before you do.
+
+## 5. Review (teacher's key)
 
 `GET /v1/attempts?pending=true` lists attempts with open answers waiting for grading. Grade and comment with
 `PATCH /v1/attempts/{id} {"answers": [{"item_id": "q3", "correct": true, "feedback": "…"}], "feedback": "…"}`.

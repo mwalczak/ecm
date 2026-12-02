@@ -5,6 +5,7 @@ mod categories;
 mod events;
 mod exercises;
 mod import;
+mod info;
 mod learning;
 mod me;
 mod students;
@@ -47,6 +48,7 @@ Agents: start with `GET /v1/students/{id}/context` (`me` for students) and read 
     security(("api_key" = [])),
     tags(
         (name = "auth", description = "Signing in with Google, for web apps. No key needed"),
+        (name = "info", description = "Where the API lives. No key needed"),
         (name = "me", description = "The caller and their keys"),
         (name = "students", description = "Students and their profiles. Students see and edit only themselves"),
         (name = "learning", description = "A student's progress and mistakes, and the context an agent needs to prepare the next lesson"),
@@ -72,6 +74,7 @@ impl Modify for BearerAuth {
 
 fn api_router() -> OpenApiRouter<AppState> {
     OpenApiRouter::with_openapi(ApiDoc::openapi())
+        .routes(routes!(info::info))
         .routes(routes!(auth::config))
         .routes(routes!(auth::google))
         .routes(routes!(me::me))
@@ -139,24 +142,31 @@ pub fn openapi(public_url: Option<&str>) -> utoipa::openapi::OpenApi {
 
 pub fn app(state: AppState) -> Router {
     let doc = openapi(state.public_url.as_deref()).to_json().expect("OpenAPI document serializes");
+    let guide = agent_guide(state.public_url.as_deref());
     let (router, _) = api_router().split_for_parts();
     router
         .route("/healthz", get(|| async { "ok" }))
         .route("/openapi.json", get(move || async move { ([(header::CONTENT_TYPE, "application/json")], doc) }))
         .route("/", get(|| async { axum::response::Redirect::to("/docs") }))
         .route("/docs", get(docs))
-        // How an AI agent prepares the next lesson from a student's history.
+        // How an AI agent prepares the next lesson from a student's history, with this server's URL filled in.
         .route(
-            "/skills/ecm-lesson-prep/SKILL.md",
-            get(|| async {
-                (
-                    [(header::CONTENT_TYPE, "text/markdown; charset=utf-8")],
-                    include_str!("../../.claude/skills/ecm-lesson-prep/SKILL.md"),
-                )
-            }),
+            AGENT_GUIDE_PATH,
+            get(move || async move { ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], guide) }),
         )
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+pub const AGENT_GUIDE_PATH: &str = "/skills/ecm-lesson-prep/SKILL.md";
+
+/// The agents' guide, with `<ECM_URL>` replaced by the API's public URL when it is known.
+pub fn agent_guide(public_url: Option<&str>) -> String {
+    let guide = include_str!("../../.claude/skills/ecm-lesson-prep/SKILL.md");
+    match public_url {
+        Some(url) => guide.replace("<ECM_URL>", url),
+        None => guide.to_owned(),
+    }
 }
 
 async fn docs() -> impl IntoResponse {
@@ -210,5 +220,15 @@ pub struct UserRef {
 impl UserRef {
     pub fn from_parts(id: Option<Uuid>, name: Option<String>) -> Option<Self> {
         id.map(|id| Self { id, name })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn agent_guide_without_a_public_url_keeps_the_placeholder() {
+        let guide = super::agent_guide(None);
+        assert!(guide.contains("<ECM_URL>/docs"));
+        assert!(super::agent_guide(Some("https://x.test")).contains("https://x.test/openapi.json"));
     }
 }

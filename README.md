@@ -9,7 +9,8 @@ Rust · Axum · SQLx · Postgres 17 · a small distroless image. Same foundation
 
 - **API docs:** `https://<API_HOST>/` (→ `/docs`) · **OpenAPI:** `https://<API_HOST>/openapi.json`
 - **For agents preparing lessons:** the [`ecm-lesson-prep` skill](.claude/skills/ecm-lesson-prep/SKILL.md), also
-  served at `https://<API_HOST>/skills/ecm-lesson-prep/SKILL.md`
+  served at `https://<API_HOST>/skills/ecm-lesson-prep/SKILL.md` with the API's address (`PUBLIC_URL`) filled in.
+  It covers teachers' agents and students' own tutoring agents
 
 ## Concepts
 
@@ -39,6 +40,7 @@ Rust · Axum · SQLx · Postgres 17 · a small distroless image. Same foundation
 
 | | |
 |---|---|
+| `GET /v1/info` | The API's public URLs: base, docs, OpenAPI, the agents' guide (no key needed) |
 | `GET /v1/auth/config` · `POST /v1/auth/google` | Sign-in with Google for web apps (no key needed) |
 | `GET /v1/me` · `GET/POST /v1/me/keys` · `DELETE /v1/keys/{id}` | The caller and their keys |
 | `GET/POST /v1/students` · `GET/PATCH/DELETE /v1/students/{id}` · `GET/POST /v1/students/{id}/keys` | Students (`{id}` may be `me`) |

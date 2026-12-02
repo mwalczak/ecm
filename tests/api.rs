@@ -197,7 +197,23 @@ async fn public_routes_and_auth(db: PgPool) {
     assert_eq!(s, StatusCode::SEE_OTHER, "the root leads to the docs");
     let (s, skill) = app.call(Method::GET, "/skills/ecm-lesson-prep/SKILL.md", None, None).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(skill.as_str().unwrap().starts_with("---\nname: ecm-lesson-prep"));
+    let skill = skill.as_str().unwrap();
+    assert!(skill.starts_with("---\nname: ecm-lesson-prep"));
+    assert!(skill.contains("at `https://ecm.test` (docs: `https://ecm.test/docs`"), "the guide names this server");
+    assert!(!skill.contains("<ECM_URL>"));
+    assert!(skill.contains("## 4. Practising with a student"));
+
+    let (s, info) = app.call(Method::GET, "/v1/info", None, None).await;
+    assert_eq!(s, StatusCode::OK, "no key needed");
+    assert_eq!(
+        info,
+        json!({
+            "api_url": "https://ecm.test",
+            "docs_url": "https://ecm.test/docs",
+            "openapi_url": "https://ecm.test/openapi.json",
+            "agent_guide_url": "https://ecm.test/skills/ecm-lesson-prep/SKILL.md",
+        })
+    );
 
     let (s, body) = app.call(Method::GET, "/v1/me", None, None).await;
     assert_eq!((s, body["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("unauthorized")));

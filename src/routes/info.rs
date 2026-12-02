@@ -1,0 +1,35 @@
+use axum::extract::State;
+use serde::Serialize;
+use utoipa::ToSchema;
+
+use crate::{AppState, extract::Json};
+
+/// Where this API lives, for clients that tell people (or their AI agents) how to reach it.
+#[derive(Serialize, ToSchema)]
+pub struct Info {
+    /// The API's public base URL (`PUBLIC_URL`), e.g. `https://ecm.walczaki.com`; `null` when not configured.
+    pub api_url: Option<String>,
+    /// Human-readable API documentation.
+    pub docs_url: Option<String>,
+    /// The OpenAPI document, e.g. for a custom GPT's actions.
+    pub openapi_url: Option<String>,
+    /// The guide AI agents follow to prepare lessons and practise with a student.
+    pub agent_guide_url: Option<String>,
+}
+
+/// Where the API lives.
+///
+/// The API's public URLs: its base, docs, OpenAPI document and the guide for AI agents. No key needed.
+#[utoipa::path(
+    get, operation_id = "getInfo", path = "/v1/info", tag = "info", security(()),
+    responses((status = 200, body = Info))
+)]
+pub async fn info(State(state): State<AppState>) -> Json<Info> {
+    let url = |path: &str| state.public_url.as_ref().map(|base| format!("{base}{path}"));
+    Json(Info {
+        api_url: url(""),
+        docs_url: url("/docs"),
+        openapi_url: url("/openapi.json"),
+        agent_guide_url: url(super::AGENT_GUIDE_PATH),
+    })
+}
