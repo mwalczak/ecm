@@ -19,7 +19,7 @@ Rust · Axum · SQLx · Postgres 17 · a small distroless image. Same foundation
 | **Users** | `teacher` (manages students, categories, exercises; assigns and reviews) or `student`. Teachers set with `TEACHER_EMAILS` are made at startup; any teacher can add students and make a student a teacher (or back). People can also sign in with Google in the web app: known users by their e-mail, and anyone else joins as a new student (unless `OPEN_REGISTRATION=false`). |
 | **Keys** | `Authorization: Bearer ecm_u_…`. Only their SHA-256 is stored. People get their first key by e-mail when the teacher adds them, or by signing in with Google (`POST /v1/auth/google`), which gives a "web sign-in" key that expires after 30 days (`expires_at`); signing out revokes it. Everyone can create more keys (one per AI agent; these don't expire) and revoke their own. Each key is rate limited (`RATE_LIMIT_PER_MINUTE`). |
 | **Students** | `level` (CEFR A1–C2, set by the teacher), `native_language` (e.g. `pl`), `goals`, and the teacher's `notes` (never shown to the student). Students see and edit only themselves (`/v1/students/me`); they can't change their level. |
-| **Categories** | The teacher's tree: Grammar › Conditionals, Vocabulary › Work, Listening… Each has a `slug` (used by agents and imports), a position among its siblings, and `levels`: what it covers at each CEFR level, e.g. `{"B1": "First and second conditional", "C1": "Mixed conditionals, inversion"}`. |
+| **Categories** | The teacher's tree: Grammar › Conditionals, Vocabulary › Work, Listening… Each has a `slug` (used by agents), a position among its siblings, and `levels`: what it covers at each CEFR level, e.g. `{"B1": "First and second conditional", "C1": "Mixed conditionals, inversion"}`. |
 | **Exercises** | A set of items in a category, at a `level` or a range (`level`–`level_max`, e.g. C1–C2), with an optional `passage` (reading text, transcript), `media_url`, and `rationale` (why it was made). Items are `multiple_choice` (options + `correct_option_id`), `gap_fill` (accepted `answers`) or `open` (graded by the teacher), each with a `skill`, `hint`, `explanation` and an `l1_note` for speakers of the exercise's `l1`. |
 | **Visibility** | Teachers see every exercise. Students see the ones assigned to them and the ones they made, **without answers, explanations or L1 notes until they submit an attempt**. Hints are shown before answering. |
 | **Student-made exercises** | A student (or their agent) can create exercises for themselves; they are assigned to them automatically and visible to them and the teacher only. |
@@ -49,37 +49,13 @@ Rust · Axum · SQLx · Postgres 17 · a small distroless image. Same foundation
 | `GET/POST /v1/groups` · `GET/PATCH/DELETE /v1/groups/{id}` · `POST /v1/groups/{id}/members` · `PATCH/DELETE /v1/groups/{id}/members/{student_id}` | Groups of students; pause a member (optionally until a date). Assignments (`group_ids`), new exercises (`assign_to_groups`) and links (`group_ids`) reach a group's members who aren't paused at that moment |
 | `GET /v1/students/{id}/context` · `…/progress` · `…/mistakes` | A student's learning history |
 | `GET/POST /v1/categories` · `GET/PATCH/DELETE /v1/categories/{id}` | The category tree (`{id}` or slug; `?format=tree\|flat`) |
-| `GET/POST /v1/exercises` · `GET/PATCH/DELETE /v1/exercises/{id}` · `POST /v1/exercises/import` | Exercises (`{id}` or slug); importing quiz files |
+| `GET/POST /v1/exercises` · `GET/PATCH/DELETE /v1/exercises/{id}` | Exercises (`{id}` or slug) |
 | `POST /v1/exercises/{id}/assignments` · `GET /v1/assignments` · `GET/PATCH/DELETE /v1/assignments/{id}` | Assignments |
 | `POST /v1/exercises/{id}/attempts` · `GET /v1/attempts` · `GET/PATCH /v1/attempts/{id}` | Attempts and review |
 | `GET /v1/events` | The action log (teachers) |
 
 Lists are paged with `limit` and `offset` and return `{items, next_offset}`. Errors are always
 `{"error": "not_found", "message": "…"}`.
-
-### Importing quiz files
-
-`POST /v1/exercises/import?parent=grammar` takes a quiz file as lesson tools and AI assistants write it:
-
-```json
-{
-  "schemaVersion": "1.0", "language": "en", "learnerL1": "pl",
-  "quizzes": [{
-    "id": "cleft-c1", "title": "Cleft sentences", "topic": "cleft-sentences", "level": "C1",
-    "description": "It-clefts, wh-clefts, all-clefts and reversed clefts.",
-    "questions": [{
-      "id": "q1", "type": "multiple_choice", "skill": "wh-cleft",
-      "prompt": "___ I really need right now is a long holiday.",
-      "options": [{"id": "a", "text": "That"}, {"id": "c", "text": "What"}], "correctOptionId": "c",
-      "hint": "…", "explanation": "…", "l1Note": "…"
-    }]
-  }]
-}
-```
-
-Each quiz becomes an exercise in the category whose slug is its `topic` (created under `parent` if missing). `level`
-can be a range (`C1-C2`). Question types are `multiple_choice`, `gap_fill` (with `answers`) and `open`. Importing
-the same quiz `id` again updates that exercise. One invalid quiz imports nothing.
 
 ## Quick start
 
@@ -95,7 +71,6 @@ cargo run                                           # http://localhost:8080/docs
 ```sh
 KEY=ecm_u_…; H="authorization: Bearer $KEY"; J='content-type: application/json'
 curl -s localhost:8080/v1/categories -H "$H" -H "$J" -d '{"name": "Grammar"}'
-curl -s 'localhost:8080/v1/exercises/import?parent=grammar' -H "$H" -H "$J" --data-binary @quizzes.json
 curl -s localhost:8080/v1/students -H "$H" -H "$J" \
   -d '{"email": "ola@example.com", "name": "Ola", "level": "C1", "native_language": "pl"}'   # e-mails Ola a key
 ```

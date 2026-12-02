@@ -5,7 +5,6 @@ mod categories;
 mod events;
 mod exercises;
 mod groups;
-mod import;
 mod info;
 mod learning;
 mod links;
@@ -37,7 +36,7 @@ use crate::AppState;
         title = "ECM API",
         description = "Practise English with exercises made for each student, by their teacher and by AI agents.\n\n\
 A **teacher** builds a tree of categories (Grammar › Conditionals, Vocabulary, Listening…), each described per CEFR \
-level, writes or imports exercises, and assigns them to **students**. Students submit attempts: multiple-choice and \
+level, writes exercises (or has AI agents write them), and assigns them to **students**. Students submit attempts: multiple-choice and \
 gap-fill answers are graded at once; open answers wait for the teacher. Every answer is kept, so the history of a \
 student's mistakes can shape the next lesson.\n\n\
 Authenticate every `/v1` request with `Authorization: Bearer <key>`. Teachers and students both have keys and can \
@@ -104,12 +103,6 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(categories::get, categories::update, categories::delete))
         .routes(routes!(exercises::list, exercises::create))
         .routes(routes!(exercises::get, exercises::update, exercises::delete))
-        // Imported files can be larger than axum's default 2 MB body limit.
-        .merge(
-            OpenApiRouter::new()
-                .routes(routes!(import::import))
-                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
-        )
         .routes(routes!(assignments::assign))
         .routes(routes!(assignments::list))
         .routes(routes!(assignments::get, assignments::update, assignments::delete))

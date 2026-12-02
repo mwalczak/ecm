@@ -153,11 +153,3 @@ mistakes.
 
 Errors are `{"error": "bad_request", "message": "…"}`; the message says what to fix (e.g. which item is invalid).
 429 means the key's per-minute limit: wait `Retry-After` seconds. Students get 404 for anything that isn't theirs.
-
-## Importing quiz files
-
-A teacher can import quizzes written elsewhere: `POST /v1/exercises/import?parent=grammar` with
-`{"schemaVersion": "1.0", "language": "en", "learnerL1": "pl", "quizzes": [{"id", "title", "topic", "level",
-"description", "questions": [{"id", "type", "skill", "prompt", "options", "correctOptionId", "answers", "hint",
-"explanation", "l1Note"}]}]}`. `topic` is the category slug (created under `parent` when missing), `level` may be a
-range like `C1-C2`, and importing the same quiz `id` again updates that exercise.

@@ -31,17 +31,6 @@ impl Level {
         let s = s.trim().to_uppercase();
         Self::ALL.into_iter().find(|l| format!("{l:?}") == s)
     }
-
-    /// A level or a range such as `C1-C2` or `B2–C1`.
-    pub fn parse_range(s: &str) -> Option<(Self, Option<Self>)> {
-        match s.split_once(['-', '–']) {
-            None => Some((Self::parse(s)?, None)),
-            Some((from, to)) => {
-                let (from, to) = (Self::parse(from)?, Self::parse(to)?);
-                (from <= to).then_some((from, (from != to).then_some(to)))
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, sqlx::Type, ToSchema)]
@@ -127,10 +116,6 @@ mod tests {
     fn levels_and_ranges() {
         assert_eq!(Level::parse(" c1 "), Some(Level::C1));
         assert_eq!(Level::parse("D1"), None);
-        assert_eq!(Level::parse_range("C1-C2"), Some((Level::C1, Some(Level::C2))));
-        assert_eq!(Level::parse_range("B2–C1"), Some((Level::B2, Some(Level::C1))));
-        assert_eq!(Level::parse_range("B1-B1"), Some((Level::B1, None)));
-        assert_eq!(Level::parse_range("C2-C1"), None);
         assert!(Level::A2 < Level::B1);
     }
 
