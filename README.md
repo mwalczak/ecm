@@ -16,7 +16,7 @@ Rust · Axum · SQLx · Postgres 17 · a small distroless image. Same foundation
 
 | | |
 |---|---|
-| **Users** | `teacher` (manages students, categories, exercises; assigns and reviews) or `student`. There is one teacher, set with `TEACHER_EMAILS`, who adds students. People can also sign in with Google in the web app: known users by their e-mail, and anyone else joins as a new student (unless `OPEN_REGISTRATION=false`). |
+| **Users** | `teacher` (manages students, categories, exercises; assigns and reviews) or `student`. Teachers set with `TEACHER_EMAILS` are made at startup; any teacher can add students and make a student a teacher (or back). People can also sign in with Google in the web app: known users by their e-mail, and anyone else joins as a new student (unless `OPEN_REGISTRATION=false`). |
 | **Keys** | `Authorization: Bearer ecm_u_…`. Only their SHA-256 is stored. People get their first key by e-mail when the teacher adds them, or by signing in with Google (`POST /v1/auth/google`), which gives a "web sign-in" key that expires after 30 days (`expires_at`); signing out revokes it. Everyone can create more keys (one per AI agent; these don't expire) and revoke their own. Each key is rate limited (`RATE_LIMIT_PER_MINUTE`). |
 | **Students** | `level` (CEFR A1–C2, set by the teacher), `native_language` (e.g. `pl`), `goals`, and the teacher's `notes` (never shown to the student). Students see and edit only themselves (`/v1/students/me`); they can't change their level. |
 | **Categories** | The teacher's tree: Grammar › Conditionals, Vocabulary › Work, Listening… Each has a `slug` (used by agents and imports), a position among its siblings, and `levels`: what it covers at each CEFR level, e.g. `{"B1": "First and second conditional", "C1": "Mixed conditionals, inversion"}`. |
@@ -44,6 +44,7 @@ Rust · Axum · SQLx · Postgres 17 · a small distroless image. Same foundation
 | `GET /v1/auth/config` · `POST /v1/auth/google` | Sign-in with Google for web apps (no key needed) |
 | `GET /v1/me` · `GET/POST /v1/me/keys` · `DELETE /v1/keys/{id}` | The caller and their keys |
 | `GET/POST /v1/students` · `GET/PATCH/DELETE /v1/students/{id}` · `GET/POST /v1/students/{id}/keys` | Students (`{id}` may be `me`) |
+| `GET /v1/teachers` · `PUT /v1/users/{id}/role` | Teachers; making a student a teacher or back (teachers only; not your own role, not `TEACHER_EMAILS` teachers) |
 | `GET /v1/students/{id}/context` · `…/progress` · `…/mistakes` | A student's learning history |
 | `GET/POST /v1/categories` · `GET/PATCH/DELETE /v1/categories/{id}` | The category tree (`{id}` or slug; `?format=tree\|flat`) |
 | `GET/POST /v1/exercises` · `GET/PATCH/DELETE /v1/exercises/{id}` · `POST /v1/exercises/import` | Exercises (`{id}` or slug); importing quiz files |

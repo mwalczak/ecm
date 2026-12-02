@@ -30,6 +30,8 @@ pub struct AppState {
     pub google: Option<Arc<google::GoogleAuth>>,
     /// Whether unknown Google users join as students (`OPEN_REGISTRATION`).
     pub open_registration: bool,
+    /// Teachers by configuration (`TEACHER_EMAILS`); the app can't make them students.
+    pub teacher_emails: Vec<String>,
 }
 
 /// Makes the configured e-mails teachers, creating their users if needed. A teacher who never had a key gets one by

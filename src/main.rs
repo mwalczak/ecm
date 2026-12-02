@@ -50,6 +50,7 @@ async fn serve() -> Result<()> {
         rate_limiter: Arc::new(ecm::ratelimit::RateLimiter::new(config.rate_limit_per_minute)),
         google: config.google_client_id.clone().map(ecm::google::GoogleAuth::new).transpose()?.map(Arc::new),
         open_registration: config.open_registration,
+        teacher_emails: config.teacher_emails.clone(),
     };
     if state.google.is_none() {
         tracing::info!("GOOGLE_CLIENT_ID is not set; sign-in with Google is off");

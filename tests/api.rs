@@ -42,6 +42,7 @@ impl TestApp {
             rate_limiter: Arc::new(ecm::ratelimit::RateLimiter::new(0)),
             google: Some(Arc::new(GoogleAuth::with_keys(CLIENT_ID.to_owned(), test_jwks()))),
             open_registration,
+            teacher_emails: vec!["boss@example.com".to_owned()],
         };
         Self { router: ecm::app(state.clone()), state, mails }
     }
@@ -677,4 +678,65 @@ async fn google_sign_in_off(db: PgPool) {
     let token = id_token("ola@example.com", json!({}));
     let (s, body) = app.call(Method::POST, "/v1/auth/google", None, Some(json!({ "id_token": token }))).await;
     assert_eq!((s, body["error"].as_str()), (StatusCode::SERVICE_UNAVAILABLE, Some("unavailable")));
+}
+
+#[sqlx::test]
+async fn teachers_promote_students_and_back(db: PgPool) {
+    let app = TestApp::new(db);
+    let teacher = app.teacher().await;
+    let (_, me) = app.get("/v1/me", &teacher).await;
+    let (ola_id, ola) = app.student(&teacher, "ola@example.com", json!({ "name": "Ola", "level": "B2" })).await;
+    let set_role = |id: String, key: String, role: &'static str| {
+        let app = &app;
+        async move {
+            app.call(Method::PUT, &format!("/v1/users/{id}/role"), Some(&key), Some(json!({ "role": role }))).await
+        }
+    };
+
+    // Students can't change roles or list teachers.
+    let (s, _) = set_role(ola_id.clone(), ola.clone(), "teacher").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = app.get("/v1/teachers", &ola).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Promote Ola: she can now do what teachers do.
+    let (s, user) = set_role(ola_id.clone(), teacher.clone(), "teacher").await;
+    assert_eq!((s, user["role"].as_str()), (StatusCode::OK, Some("teacher")), "{user}");
+    let (s, _) = app.get("/v1/students", &ola).await;
+    assert_eq!(s, StatusCode::OK, "her existing key now acts as a teacher");
+    let (_, teachers) = app.get("/v1/teachers", &ola).await;
+    let names: Vec<&str> = teachers.as_array().unwrap().iter().map(|t| t["email"].as_str().unwrap()).collect();
+    assert_eq!(names, ["teacher@example.com", "ola@example.com"], "by name: Ms Smith, Ola");
+    let (s, err) = set_role(ola_id.clone(), ola.clone(), "student").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "nobody changes their own role: {err}");
+
+    // A teacher from TEACHER_EMAILS can't be demoted in the app.
+    let boss: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (id, email, role) VALUES ($1, 'BOSS@example.com', 'teacher') RETURNING id",
+    )
+    .bind(Uuid::now_v7())
+    .fetch_one(&app.state.db)
+    .await
+    .unwrap();
+    let (_, teachers) = app.get("/v1/teachers", &teacher).await;
+    assert_eq!(teachers[0]["from_config"], true, "{teachers}");
+    let (s, err) = set_role(boss.to_string(), ola.clone(), "student").await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(err["message"].as_str().unwrap().contains("TEACHER_EMAILS"));
+
+    // Back to student: her profile and history are still there; the change is logged.
+    let (s, user) = set_role(ola_id.clone(), me["id"].as_str().unwrap().to_owned(), "student").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "a user id is not a key: {user}");
+    let (s, _) = set_role(ola_id.clone(), teacher.clone(), "student").await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, student) = app.get(&format!("/v1/students/{ola_id}"), &teacher).await;
+    assert_eq!(student["level"], "B2");
+    let (_, events) = app.get(&format!("/v1/events?student_id={ola_id}&action=user.updated"), &teacher).await;
+    let changes: Vec<&Value> = events["items"].as_array().unwrap().iter().map(|e| &e["changes"]["role"]).collect();
+    assert_eq!(
+        changes,
+        [&json!({ "from": "teacher", "to": "student" }), &json!({ "from": "student", "to": "teacher" })]
+    );
+    let (s, _) = set_role(Uuid::now_v7().to_string(), teacher.clone(), "teacher").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }
