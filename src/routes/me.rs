@@ -33,6 +33,40 @@ pub async fn me(State(state): State<AppState>, principal: Principal) -> ApiResul
     Ok(Json(load_me(&state.db, principal.id).await?))
 }
 
+#[derive(Deserialize, ToSchema)]
+pub struct UpdateMe {
+    /// Your name, as others see it. An empty string clears it.
+    pub name: Option<String>,
+}
+
+/// Update me.
+///
+/// Sets your name, shown to teachers and students instead of your e-mail.
+#[utoipa::path(patch, operation_id = "updateMe", path = "/v1/me", tag = "me", request_body = UpdateMe, responses((status = 200, body = Me)))]
+pub async fn update_me(
+    State(state): State<AppState>,
+    principal: Principal,
+    Json(body): Json<UpdateMe>,
+) -> ApiResult<Json<Me>> {
+    if let Some(name) = body.name {
+        let name = non_blank(Some(name));
+        let mut tx = state.db.begin().await?;
+        sqlx::query("UPDATE users SET name = $2, updated_at = now() WHERE id = $1")
+            .bind(principal.id)
+            .bind(&name)
+            .execute(&mut *tx)
+            .await?;
+        if name != principal.name {
+            Event::new("user.updated", "user", principal.id)
+                .changes(serde_json::json!({ "name": { "from": principal.name, "to": name } }))
+                .record(&mut *tx, (&principal).into())
+                .await?;
+        }
+        tx.commit().await?;
+    }
+    Ok(Json(load_me(&state.db, principal.id).await?))
+}
+
 pub async fn load_me(db: impl sqlx::PgExecutor<'_>, id: Uuid) -> sqlx::Result<Me> {
     sqlx::query_as("SELECT id, email, name, role, level, native_language, goals FROM users WHERE id = $1")
         .bind(id)

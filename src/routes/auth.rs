@@ -88,7 +88,17 @@ pub async fn google(State(state): State<AppState>, Json(body): Json<GoogleSignIn
         .fetch_optional(&mut *tx)
         .await?;
     let id = match existing {
-        Some(id) => id,
+        Some(id) => {
+            // Someone added without a name gets the one from their Google account.
+            if let Some(name) = non_blank(user.name.clone()) {
+                sqlx::query("UPDATE users SET name = $2, updated_at = now() WHERE id = $1 AND name IS NULL")
+                    .bind(id)
+                    .bind(name)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            id
+        }
         None if !state.open_registration => {
             return Err(ApiError::forbidden(format!(
                 "{} is not registered, and joining is closed; ask your teacher to add you",

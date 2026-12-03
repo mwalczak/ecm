@@ -77,7 +77,7 @@ struct LinkRow {
 }
 
 const SELECT: &str = "SELECT l.id, l.url, l.title, l.description, l.category_id, l.level, l.level_max, l.audience,
-    l.shared_by, coalesce(u.name, u.email) AS shared_by_name, l.created_at, l.updated_at
+    l.shared_by, u.name AS shared_by_name, l.created_at, l.updated_at
     FROM links l LEFT JOIN users u ON u.id = l.shared_by";
 
 /// Restricts to the links a student sees: shared with all students, or with them.
@@ -103,7 +103,7 @@ async fn with_students(
     let mut read_at: HashMap<Uuid, DateTime<Utc>> = HashMap::new();
     if principal.is_teacher() {
         let reads: Vec<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
-            "SELECT r.link_id, u.id, coalesce(u.name, u.email) FROM link_reads r JOIN users u ON u.id = r.student_id
+            "SELECT r.link_id, u.id, u.name FROM link_reads r JOIN users u ON u.id = r.student_id
              WHERE r.link_id = ANY($1) ORDER BY lower(coalesce(u.name, u.email))",
         )
         .bind(&ids)
@@ -123,7 +123,7 @@ async fn with_students(
     }
     if principal.is_teacher() {
         let shared: Vec<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
-            "SELECT ls.link_id, u.id, coalesce(u.name, u.email) FROM link_students ls
+            "SELECT ls.link_id, u.id, u.name FROM link_students ls
              JOIN users u ON u.id = ls.student_id
              WHERE ls.link_id = ANY($1) ORDER BY lower(coalesce(u.name, u.email))",
         )

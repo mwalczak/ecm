@@ -916,3 +916,36 @@ async fn students_mark_links_read(db: PgPool) {
     let (_, all) = app.get("/v1/links", &teacher).await;
     assert_eq!(all[0]["read_by"], json!([]));
 }
+
+#[sqlx::test]
+async fn names_not_emails(db: PgPool) {
+    let app = TestApp::new(db);
+    let teacher = app.teacher().await;
+    let (_, ola) = app.student(&teacher, "ola@example.com", json!({})).await;
+
+    // Anyone sets their own name; a teacher too.
+    let (s, me) = app.patch("/v1/me", &teacher, json!({ "name": "  Scott Smith " })).await;
+    assert_eq!((s, me["name"].as_str()), (StatusCode::OK, Some("Scott Smith")));
+
+    // Links name the teacher; a user without a name shows none, never their e-mail.
+    let (_, link) = app
+        .post(
+            "/v1/links",
+            &teacher,
+            json!({ "url": "https://example.org/n", "title": "N", "audience": "all_students" }),
+        )
+        .await;
+    assert_eq!(link["shared_by"]["name"], "Scott Smith");
+    let (_, me) = app.patch("/v1/me", &teacher, json!({ "name": "" })).await;
+    assert_eq!(me["name"], Value::Null);
+    let (_, theirs) = app.get("/v1/links", &ola).await;
+    assert_eq!(theirs[0]["shared_by"]["name"], Value::Null, "{theirs}");
+
+    // Signing in with Google fills in a missing name, and doesn't replace one that is set.
+    let sign_in = |token: String| app.call(Method::POST, "/v1/auth/google", None, Some(json!({ "id_token": token })));
+    let (s, signed) = sign_in(id_token("ola@example.com", json!({ "name": "Ola Nowak" }))).await;
+    assert_eq!((s, signed["me"]["name"].as_str()), (StatusCode::OK, Some("Ola Nowak")));
+    app.patch("/v1/me", &ola, json!({ "name": "Ola" })).await;
+    let (_, signed) = sign_in(id_token("ola@example.com", json!({ "name": "Aleksandra Nowak" }))).await;
+    assert_eq!(signed["me"]["name"], "Ola");
+}
