@@ -133,7 +133,7 @@ Repository settings → Secrets and variables → Actions:
 
 | Variable | |
 |---|---|
-| `API_HOST` | e.g. `ecm.walczaki.com`, with DNS pointing at the VPS |
+| `API_HOST` | e.g. `api.connectenglishmethod.com`, with DNS pointing at the VPS |
 | `SMTP_USERNAME` | e.g. `you@gmail.com` |
 | `SMTP_HOST`, `MAIL_FROM` | Optional; default `smtp.gmail.com` and `ECM <SMTP_USERNAME>` |
 | `GOOGLE_CLIENT_ID` | Optional; turns on sign-in with Google (it isn't secret) |

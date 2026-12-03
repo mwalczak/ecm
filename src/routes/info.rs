@@ -7,7 +7,7 @@ use crate::{AppState, extract::Json};
 /// Where this API lives, for clients that tell people (or their AI agents) how to reach it.
 #[derive(Serialize, ToSchema)]
 pub struct Info {
-    /// The API's public base URL (`PUBLIC_URL`), e.g. `https://ecm.walczaki.com`; `null` when not configured.
+    /// The API's public base URL (`PUBLIC_URL`), e.g. `https://api.connectenglishmethod.com`; `null` when not configured.
     pub api_url: Option<String>,
     /// Human-readable API documentation.
     pub docs_url: Option<String>,
