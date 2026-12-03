@@ -949,3 +949,22 @@ async fn names_not_emails(db: PgPool) {
     let (_, signed) = sign_in(id_token("ola@example.com", json!({ "name": "Aleksandra Nowak" }))).await;
     assert_eq!(signed["me"]["name"], "Ola");
 }
+
+#[sqlx::test]
+async fn interface_language(db: PgPool) {
+    let app = TestApp::new(db);
+    let teacher = app.teacher().await;
+    let (_, ola) = app.student(&teacher, "ola@example.com", json!({ "name": "Ola" })).await;
+
+    // English by default; a student switches to Polish, keeping their name.
+    let (_, me) = app.get("/v1/me", &ola).await;
+    assert_eq!(me["ui_language"], "en");
+    let (s, me) = app.patch("/v1/me", &ola, json!({ "ui_language": "pl" })).await;
+    assert_eq!((s, me["ui_language"].as_str(), me["name"].as_str()), (StatusCode::OK, Some("pl"), Some("Ola")));
+    let (_, me) = app.get("/v1/me", &ola).await;
+    assert_eq!(me["ui_language"], "pl");
+
+    // Only the languages the web app has.
+    let (s, err) = app.patch("/v1/me", &ola, json!({ "ui_language": "de" })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{err}");
+}

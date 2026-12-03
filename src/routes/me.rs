@@ -19,6 +19,8 @@ pub struct Me {
     pub email: String,
     pub name: Option<String>,
     pub role: Role,
+    /// The language of the web app's interface: `en` or `pl`.
+    pub ui_language: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub level: Option<Level>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -37,38 +39,59 @@ pub async fn me(State(state): State<AppState>, principal: Principal) -> ApiResul
 pub struct UpdateMe {
     /// Your name, as others see it. An empty string clears it.
     pub name: Option<String>,
+    /// The language of the web app's interface: `en` or `pl`.
+    pub ui_language: Option<String>,
 }
+
+/// The languages the web app's interface is in.
+pub const UI_LANGUAGES: [&str; 2] = ["en", "pl"];
 
 /// Update me.
 ///
-/// Sets your name, shown to teachers and students instead of your e-mail.
-#[utoipa::path(patch, operation_id = "updateMe", path = "/v1/me", tag = "me", request_body = UpdateMe, responses((status = 200, body = Me)))]
+/// Sets your name, shown to teachers and students instead of your e-mail, and the language of the web app.
+#[utoipa::path(
+    patch, operation_id = "updateMe", path = "/v1/me", tag = "me", request_body = UpdateMe,
+    responses((status = 200, body = Me), (status = 400, body = ErrorBody))
+)]
 pub async fn update_me(
     State(state): State<AppState>,
     principal: Principal,
     Json(body): Json<UpdateMe>,
 ) -> ApiResult<Json<Me>> {
-    if let Some(name) = body.name {
-        let name = non_blank(Some(name));
+    if let Some(lang) = &body.ui_language
+        && !UI_LANGUAGES.contains(&lang.as_str())
+    {
+        return Err(ApiError::bad_request(format!("ui_language must be one of: {}", UI_LANGUAGES.join(", "))));
+    }
+    let before = load_me(&state.db, principal.id).await?;
+    let name = body.name.map(|n| non_blank(Some(n))).unwrap_or_else(|| before.name.clone());
+    let ui_language = body.ui_language.unwrap_or_else(|| before.ui_language.clone());
+    let mut changes = serde_json::Map::new();
+    if name != before.name {
+        changes.insert("name".into(), serde_json::json!({ "from": before.name, "to": name }));
+    }
+    if ui_language != before.ui_language {
+        changes.insert("ui_language".into(), serde_json::json!({ "from": before.ui_language, "to": ui_language }));
+    }
+    if !changes.is_empty() {
         let mut tx = state.db.begin().await?;
-        sqlx::query("UPDATE users SET name = $2, updated_at = now() WHERE id = $1")
+        sqlx::query("UPDATE users SET name = $2, ui_language = $3, updated_at = now() WHERE id = $1")
             .bind(principal.id)
             .bind(&name)
+            .bind(&ui_language)
             .execute(&mut *tx)
             .await?;
-        if name != principal.name {
-            Event::new("user.updated", "user", principal.id)
-                .changes(serde_json::json!({ "name": { "from": principal.name, "to": name } }))
-                .record(&mut *tx, (&principal).into())
-                .await?;
-        }
+        Event::new("user.updated", "user", principal.id)
+            .changes(serde_json::Value::Object(changes))
+            .record(&mut *tx, (&principal).into())
+            .await?;
         tx.commit().await?;
     }
     Ok(Json(load_me(&state.db, principal.id).await?))
 }
 
 pub async fn load_me(db: impl sqlx::PgExecutor<'_>, id: Uuid) -> sqlx::Result<Me> {
-    sqlx::query_as("SELECT id, email, name, role, level, native_language, goals FROM users WHERE id = $1")
+    sqlx::query_as("SELECT id, email, name, role, ui_language, level, native_language, goals FROM users WHERE id = $1")
         .bind(id)
         .fetch_one(db)
         .await
