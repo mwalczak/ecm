@@ -11,6 +11,7 @@ mod links;
 mod me;
 mod students;
 mod teachers;
+mod vocabulary;
 
 use axum::{
     Router,
@@ -60,6 +61,7 @@ Agents: start with `GET /v1/students/{id}/context` (`me` for students) and read 
         (name = "categories", description = "The teacher's tree of what there is to learn, described per CEFR level"),
         (name = "exercises", description = "Sets of questions in a category, at a level. Students see their own and the ones assigned to them, without answers until they submit"),
         (name = "assignments", description = "Exercises given to students"),
+        (name = "vocabulary", description = "Each student's list of words to remember, practised with spaced repetition"),
         (name = "attempts", description = "Students' answers, graded automatically or by the teacher"),
         (name = "events", description = "The action log: who did what, when, and what changed. Teachers only"),
     )
@@ -110,6 +112,9 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(attempts::submit))
         .routes(routes!(attempts::list))
         .routes(routes!(attempts::get, attempts::review))
+        .routes(routes!(vocabulary::list, vocabulary::add))
+        .routes(routes!(vocabulary::update, vocabulary::delete))
+        .routes(routes!(vocabulary::review))
         .routes(routes!(events::list))
 }
 

@@ -37,6 +37,8 @@ You get, in one call:
   `feedback`.
 - `open_assignments`: what the student already has to do. Don't duplicate it.
 - `recent_attempts`: what they did lately and how it went.
+- `vocabulary`: words the student is learning (added from readings, by themselves or by the teacher), least known
+  first. `stage` 0 is new or just forgotten, 5 well known; `lapses` counts how often they forgot it.
 
 More history: `GET /v1/students/{id}/mistakes?skill=…&category=…&since=…` (paged with `limit`/`offset`).
 
@@ -51,6 +53,8 @@ covered at each level). Put exercises only in existing categories; ask the teach
   distractors and the explanation must address.
 - Stay at the student's level; go one level up only for skills they get right consistently.
 - Fit their `goals` (topics, vocabulary, exam format).
+- Work words from `vocabulary` into exercises, especially low `stage` and high `lapses` ones: gap-fills in new
+  sentences, choosing the right word, using it in an open answer. Use the skill `vocabulary`.
 - When `native_language` is set, think about interference from that language and write `l1_note`s.
 
 Say in `rationale` why you made the exercise, e.g. "4 of 6 mixed-conditional items wrong in the last two weeks,
@@ -110,11 +114,19 @@ Item rules:
   skill; make a new one only for something new.
 - `hint` is shown before answering; `explanation` and `l1_note` only after. Every item should have an explanation.
 - 8–12 items is a good exercise. Put a reading text or transcript in `passage`, audio or video in `media_url`.
+- For a reading, list in `key_words` the 5–12 words in the passage most worth learning at its level, each with a short
+  `meaning` in simple English: `[{"word": "reluctant", "meaning": "not wanting to do something"}]`. Write each word
+  as it appears in the passage (`thrived`, `look forward to`), so the app can highlight it; students tap them to add
+  them to their vocabulary list.
 
 Teachers: `assign_to` assigns at once (`assign_to_groups` for whole groups, see `GET /v1/groups`); or later
 `POST /v1/exercises/{id}/assignments {"student_ids": […], "group_ids": […]}`. A group reaches only its members
 who aren't paused (on holiday) right now.
 Students: the exercise is assigned to them automatically.
+
+**Vocabulary lists.** `GET /v1/students/{id}/vocabulary` (`?due=true` for today's words) lists a student's words;
+`POST /v1/students/{id}/vocabulary {"word": "…", "meaning": "…", "example": "…"}` adds one (409 if already there).
+The student practises them as flash cards in the web app (`POST /v1/vocabulary/{id}/reviews {"remembered": true}`).
 
 **Acting for a student:** you see the answers because you wrote the exercise. Don't show them, the explanations or
 the L1 notes before the student has answered. Submit only the student's own answers (see section 4).

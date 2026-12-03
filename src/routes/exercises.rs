@@ -34,6 +34,9 @@ pub struct Exercise {
     pub passage: Option<String>,
     /// Audio or video, e.g. for listening.
     pub media_url: Option<String>,
+    /// Words in the `passage` worth learning at this level, with their meaning. Apps highlight them, and students can
+    /// add them to their vocabulary list.
+    pub key_words: Vec<KeyWord>,
     /// The language the items' `l1_note`s are written for, e.g. `pl`.
     pub l1: Option<String>,
     pub items: Vec<Item>,
@@ -57,6 +60,7 @@ pub struct ExerciseRow {
     pub description: Option<String>,
     pub passage: Option<String>,
     pub media_url: Option<String>,
+    pub key_words: Jsonb<Vec<KeyWord>>,
     pub l1: Option<String>,
     pub items: Jsonb<Vec<Item>>,
     pub rationale: Option<String>,
@@ -84,6 +88,7 @@ impl ExerciseRow {
             description: self.description,
             passage: self.passage,
             media_url: self.media_url,
+            key_words: self.key_words.0,
             l1: self.l1,
             items,
             answers_hidden: !self.revealed,
@@ -100,7 +105,7 @@ impl ExerciseRow {
 fn select(principal: &Principal) -> QueryBuilder<Postgres> {
     let mut qb = QueryBuilder::new(
         "SELECT e.id, e.slug, e.category_id, e.level, e.level_max, e.title, e.description, e.passage, e.media_url,
-                e.l1, e.items, e.rationale, e.author_id, u.name AS author_name, e.created_at, e.updated_at, (",
+                e.key_words, e.l1, e.items, e.rationale, e.author_id, u.name AS author_name, e.created_at, e.updated_at, (",
     );
     qb.push_bind(principal.is_teacher())
         .push(" OR coalesce(e.author_id = ")
@@ -203,6 +208,10 @@ pub struct CreateExercise {
     pub description: Option<String>,
     pub passage: Option<String>,
     pub media_url: Option<String>,
+    /// Words in the passage worth learning at this level (up to 50), e.g. `[{"word": "reluctant", "meaning": "not
+    /// wanting to do something"}]`. Use the form found in the passage, so apps can highlight it.
+    #[serde(default)]
+    pub key_words: Vec<KeyWord>,
     /// The language of the items' `l1_note`s, e.g. `pl`.
     pub l1: Option<String>,
     pub items: Vec<ItemInput>,
@@ -230,9 +239,38 @@ pub struct Fields {
     pub description: Option<String>,
     pub passage: Option<String>,
     pub media_url: Option<String>,
+    pub key_words: Vec<KeyWord>,
     pub l1: Option<String>,
     pub items: Vec<Item>,
     pub rationale: Option<String>,
+}
+
+/// A word worth learning in a reading, and what it means.
+#[derive(Serialize, Deserialize, ToSchema, Clone, Debug, PartialEq)]
+pub struct KeyWord {
+    /// As it appears in the passage, e.g. `reluctant` or `look forward to`.
+    pub word: String,
+    /// A short explanation in simple English (or a translation).
+    pub meaning: Option<String>,
+}
+
+/// Trims key words, drops empty and repeated ones (ignoring case) and checks the sizes.
+pub fn check_key_words(words: Vec<KeyWord>) -> ApiResult<Vec<KeyWord>> {
+    let mut out: Vec<KeyWord> = Vec::new();
+    for w in words {
+        let Some(word) = non_blank(Some(w.word)) else { continue };
+        if word.chars().count() > 60 {
+            return Err(ApiError::bad_request(format!("key word too long (60 characters at most): {word}")));
+        }
+        if out.iter().any(|o| o.word.to_lowercase() == word.to_lowercase()) {
+            continue;
+        }
+        out.push(KeyWord { word, meaning: non_blank(w.meaning) });
+    }
+    if out.len() > 50 {
+        return Err(ApiError::bad_request("at most 50 key words"));
+    }
+    Ok(out)
 }
 
 pub fn check_slug(slug: Option<String>) -> ApiResult<Option<String>> {
@@ -266,8 +304,8 @@ impl Fields {
     ) -> ApiResult<()> {
         sqlx::query(
             "INSERT INTO exercises (id, category_id, slug, level, level_max, title, description, passage, media_url, l1,
-                                    items, rationale, author_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+                                    items, rationale, author_id, key_words)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(id)
         .bind(self.category_id)
@@ -282,6 +320,7 @@ impl Fields {
         .bind(Jsonb(&self.items))
         .bind(&self.rationale)
         .bind(author_id)
+        .bind(Jsonb(&self.key_words))
         .execute(&mut *db)
         .await
         .map_err(|e| match ApiError::from(e) {
@@ -291,7 +330,7 @@ impl Fields {
         Event::new("exercise.created", "exercise", id)
             .changes(serde_json::json!({
                 "category_id": self.category_id, "slug": self.slug, "level": self.level, "level_max": self.level_max,
-                "title": self.title, "items": self.items.len(),
+                "title": self.title, "items": self.items.len(), "key_words": self.key_words.len(),
             }))
             .record(&mut *db, principal.into())
             .await?;
@@ -329,6 +368,7 @@ pub async fn create(
         description: non_blank(body.description),
         passage: non_blank(body.passage),
         media_url: non_blank(body.media_url),
+        key_words: check_key_words(body.key_words)?,
         l1: language_code(body.l1).map_err(ApiError::bad_request)?,
         items: items::validate(body.items).map_err(ApiError::bad_request)?,
         rationale: non_blank(body.rationale),
@@ -379,6 +419,8 @@ pub struct UpdateExercise {
     pub description: Option<String>,
     pub passage: Option<String>,
     pub media_url: Option<String>,
+    /// Replaces all key words; `[]` removes them.
+    pub key_words: Option<Vec<KeyWord>>,
     pub l1: Option<String>,
     /// Replaces all items. Past attempts keep a copy of the items they answered.
     pub items: Option<Vec<ItemInput>>,
@@ -426,6 +468,10 @@ pub async fn update(
         description: text(body.description, &current.description),
         passage: text(body.passage, &current.passage),
         media_url: text(body.media_url, &current.media_url),
+        key_words: match body.key_words {
+            Some(words) => check_key_words(words)?,
+            None => current.key_words.0.clone(),
+        },
         l1: match body.l1 {
             Some(l) => language_code(Some(l)).map_err(ApiError::bad_request)?,
             None => current.l1.clone(),
@@ -448,6 +494,7 @@ pub async fn update(
         .changed("description", &current.description, &fields.description)
         .changed("passage", &current.passage, &fields.passage)
         .field("media_url", &current.media_url, &fields.media_url)
+        .changed("key_words", &current.key_words.0, &fields.key_words)
         .field("l1", &current.l1, &fields.l1)
         .changed("items", &current.items.0, &fields.items)
         .changed("rationale", &current.rationale, &fields.rationale);
@@ -464,7 +511,7 @@ pub async fn update(
 pub async fn update_fields(db: &mut sqlx::PgConnection, id: Uuid, fields: &Fields) -> ApiResult<()> {
     sqlx::query(
         "UPDATE exercises SET category_id = $2, slug = $3, level = $4, level_max = $5, title = $6, description = $7,
-           passage = $8, media_url = $9, l1 = $10, items = $11, rationale = $12, updated_at = now()
+           passage = $8, media_url = $9, l1 = $10, items = $11, rationale = $12, key_words = $13, updated_at = now()
          WHERE id = $1",
     )
     .bind(id)
@@ -479,6 +526,7 @@ pub async fn update_fields(db: &mut sqlx::PgConnection, id: Uuid, fields: &Field
     .bind(&fields.l1)
     .bind(Jsonb(&fields.items))
     .bind(&fields.rationale)
+    .bind(Jsonb(&fields.key_words))
     .execute(db)
     .await
     .map_err(|e| match ApiError::from(e) {

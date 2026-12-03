@@ -968,3 +968,77 @@ async fn interface_language(db: PgPool) {
     let (s, err) = app.patch("/v1/me", &ola, json!({ "ui_language": "de" })).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{err}");
 }
+
+#[sqlx::test]
+async fn key_words_and_vocabulary(db: PgPool) {
+    let app = TestApp::new(db);
+    let teacher = app.teacher().await;
+    app.categories(&teacher).await;
+    let (ola_id, ola) = app.student(&teacher, "ola@example.com", json!({ "level": "B2" })).await;
+    let (_, piotr) = app.student(&teacher, "piotr@example.com", json!({})).await;
+
+    // A reading with key words: trimmed, repeats dropped; students see them before answering.
+    let mut body = exercise_body(&[&ola_id]);
+    body["passage"] = "She was reluctant to leave.".into();
+    body["key_words"] = json!([
+        { "word": " reluctant ", "meaning": "not wanting to do something" },
+        { "word": "Reluctant" },
+        { "word": "leave", "meaning": "" }
+    ]);
+    let (s, exercise) = app.post("/v1/exercises", &teacher, body).await;
+    assert_eq!(s, StatusCode::CREATED, "{exercise}");
+    let id = exercise["id"].as_str().unwrap();
+    let (_, seen) = app.get(&format!("/v1/exercises/{id}"), &ola).await;
+    assert_eq!(
+        seen["key_words"],
+        json!([{ "word": "reluctant", "meaning": "not wanting to do something" }, { "word": "leave", "meaning": null }])
+    );
+    let (_, changed) = app.patch(&format!("/v1/exercises/{id}"), &teacher, json!({ "key_words": [] })).await;
+    assert_eq!(changed["key_words"], json!([]));
+
+    // Ola adds words from the reading, and one of her own; a repeat is a conflict.
+    let add = |word: &str, extra: Value| {
+        let mut body = extra;
+        body["word"] = word.into();
+        app.post("/v1/students/me/vocabulary", &ola, body)
+    };
+    let (s, word) = add("reluctant", json!({ "meaning": "not wanting", "exercise_id": id })).await;
+    assert_eq!(s, StatusCode::CREATED, "{word}");
+    assert_eq!((word["stage"].as_i64(), word["exercise_title"].as_str()), (Some(0), Some("Mixed conditionals")));
+    let (s, _) = add("Reluctant", json!({})).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _) = add("thrive", json!({})).await;
+    assert_eq!(s, StatusCode::CREATED);
+    // Not to someone else's list, nor from an exercise she can't see.
+    let (s, _) = app.post(&format!("/v1/students/{ola_id}/vocabulary"), &piotr, json!({ "word": "x" })).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _) = app.post("/v1/students/me/vocabulary", &piotr, json!({ "word": "x", "exercise_id": id })).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Both are due today. Remembering moves a word on; forgetting brings it back tomorrow.
+    let (_, due) = app.get("/v1/students/me/vocabulary?due=true", &ola).await;
+    assert_eq!(due["items"].as_array().unwrap().len(), 2);
+    let word_id = word["id"].as_str().unwrap();
+    let (s, reviewed) =
+        app.post(&format!("/v1/vocabulary/{word_id}/reviews"), &ola, json!({ "remembered": true })).await;
+    assert_eq!((s, reviewed["stage"].as_i64(), reviewed["reviews"].as_i64()), (StatusCode::OK, Some(1), Some(1)));
+    let (_, due) = app.get("/v1/students/me/vocabulary?due=true", &ola).await;
+    assert_eq!(due["items"][0]["word"], "thrive");
+    let thrive = due["items"][0]["id"].as_str().unwrap().to_owned();
+    let (_, forgot) = app.post(&format!("/v1/vocabulary/{thrive}/reviews"), &ola, json!({ "remembered": false })).await;
+    assert_eq!((forgot["stage"].as_i64(), forgot["lapses"].as_i64()), (Some(0), Some(1)));
+
+    // The teacher (and agents) see the list in the context, least known first; others get 404 for her words.
+    let (_, context) = app.get(&format!("/v1/students/{ola_id}/context"), &teacher).await;
+    let words: Vec<_> = context["vocabulary"].as_array().unwrap().iter().map(|w| w["word"].clone()).collect();
+    assert_eq!(words, [json!("thrive"), json!("reluctant")]);
+    let (s, _) = app.delete(&format!("/v1/vocabulary/{word_id}"), &piotr).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, edited) =
+        app.patch(&format!("/v1/vocabulary/{word_id}"), &ola, json!({ "example": "I was reluctant." })).await;
+    assert_eq!((s, edited["example"].as_str()), (StatusCode::OK, Some("I was reluctant.")));
+    let (s, _) = app.delete(&format!("/v1/vocabulary/{word_id}"), &ola).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, all) = app.get("/v1/students/me/vocabulary", &ola).await;
+    assert_eq!(all["items"].as_array().unwrap().len(), 1);
+}

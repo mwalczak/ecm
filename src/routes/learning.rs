@@ -12,6 +12,7 @@ use super::{
     attempts::Score,
     categories::{CategoryRef, Tree},
     students::{self, Student},
+    vocabulary::{self, VocabularyWord},
 };
 use crate::{
     AppState,
@@ -334,6 +335,9 @@ pub struct StudentContext {
     pub open_assignments: Vec<Assignment>,
     /// The latest attempts, newest first.
     pub recent_attempts: Vec<AttemptSummary>,
+    /// Words on the student's vocabulary list, the least known first (new and forgotten ones, then the most often
+    /// forgotten). Use them in exercises.
+    pub vocabulary: Vec<VocabularyWord>,
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -345,12 +349,14 @@ pub struct ContextQuery {
     pub attempts: Option<i64>,
     /// Progress from this time on; default all time.
     pub since: Option<DateTime<Utc>>,
+    /// How many vocabulary words to include: 0 to 200, default 50.
+    pub vocabulary: Option<i64>,
 }
 
 /// A student's learning context.
 ///
-/// The student's profile, progress per category and skill, recent mistakes, open assignments and recent attempts,
-/// in one call. Made for AI agents preparing the next lesson: with a teacher's key for any student, with a
+/// The student's profile, progress per category and skill, recent mistakes, open assignments, recent attempts and
+/// the vocabulary they are learning, in one call. Made for AI agents preparing the next lesson: with a teacher's key for any student, with a
 /// student's key for `me`.
 #[utoipa::path(
     get, operation_id = "getStudentContext", path = "/v1/students/{id}/context", tag = "learning",
@@ -399,5 +405,6 @@ pub async fn context(
             score: Score { correct: r.correct, wrong: r.wrong, pending: r.pending, total: r.total },
         })
         .collect();
-    Ok(Json(StudentContext { student, progress, recent_mistakes, open_assignments, recent_attempts }))
+    let vocabulary = vocabulary::hardest(&state.db, student.id, query.vocabulary.unwrap_or(50).clamp(0, 200)).await?;
+    Ok(Json(StudentContext { student, progress, recent_mistakes, open_assignments, recent_attempts, vocabulary }))
 }
