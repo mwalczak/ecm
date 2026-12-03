@@ -51,6 +51,10 @@ pub struct Link {
     pub audience: Audience,
     /// For `selected_students`: who sees it. Teachers only; students get an empty list.
     pub students: Vec<UserRef>,
+    /// Students: when you marked it as read; `null` if you haven't.
+    pub read_at: Option<DateTime<Utc>>,
+    /// Teachers: the students who marked it as read.
+    pub read_by: Vec<UserRef>,
     pub shared_by: Option<UserRef>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -93,9 +97,31 @@ async fn with_students(
     rows: Vec<LinkRow>,
     tree: &Tree,
 ) -> ApiResult<Vec<Link>> {
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     let mut by_link: HashMap<Uuid, Vec<UserRef>> = HashMap::new();
+    let mut read_by: HashMap<Uuid, Vec<UserRef>> = HashMap::new();
+    let mut read_at: HashMap<Uuid, DateTime<Utc>> = HashMap::new();
     if principal.is_teacher() {
-        let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+        let reads: Vec<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
+            "SELECT r.link_id, u.id, coalesce(u.name, u.email) FROM link_reads r JOIN users u ON u.id = r.student_id
+             WHERE r.link_id = ANY($1) ORDER BY lower(coalesce(u.name, u.email))",
+        )
+        .bind(&ids)
+        .fetch_all(&state.db)
+        .await?;
+        for (link, id, name) in reads {
+            read_by.entry(link).or_default().push(UserRef { id, name });
+        }
+    } else {
+        let reads: Vec<(Uuid, DateTime<Utc>)> =
+            sqlx::query_as("SELECT link_id, read_at FROM link_reads WHERE link_id = ANY($1) AND student_id = $2")
+                .bind(&ids)
+                .bind(principal.id)
+                .fetch_all(&state.db)
+                .await?;
+        read_at.extend(reads);
+    }
+    if principal.is_teacher() {
         let shared: Vec<(Uuid, Uuid, Option<String>)> = sqlx::query_as(
             "SELECT ls.link_id, u.id, coalesce(u.name, u.email) FROM link_students ls
              JOIN users u ON u.id = ls.student_id
@@ -112,6 +138,8 @@ async fn with_students(
         .into_iter()
         .map(|r| Link {
             students: by_link.remove(&r.id).unwrap_or_default(),
+            read_at: read_at.remove(&r.id),
+            read_by: read_by.remove(&r.id).unwrap_or_default(),
             id: r.id,
             url: r.url,
             title: r.title,
@@ -482,6 +510,54 @@ pub fn normalize_url(url: &str) -> ApiResult<(String, String)> {
         return Err(ApiError::bad_request(format!("{url:?} is not a web address")));
     }
     Ok((url.to_owned(), format!("{host}/{}", path.trim_end_matches('/'))))
+}
+
+/// Mark a link as read.
+///
+/// Students only, for links shared with them. Marking it again keeps the first time.
+#[utoipa::path(
+    put, operation_id = "markLinkRead", path = "/v1/links/{id}/read", tag = "links", params(("id" = Uuid, Path)),
+    responses((status = 200, body = Link), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+pub async fn mark_read(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Link>> {
+    if principal.is_teacher() {
+        return Err(ApiError::forbidden("students mark links as read"));
+    }
+    let tree = Tree::load(&state.db).await?;
+    load(&state, &principal, id, &tree).await?;
+    sqlx::query("INSERT INTO link_reads (link_id, student_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(id)
+        .bind(principal.id)
+        .execute(&state.db)
+        .await?;
+    Ok(Json(load(&state, &principal, id, &tree).await?))
+}
+
+/// Mark a link as unread.
+#[utoipa::path(
+    delete, operation_id = "markLinkUnread", path = "/v1/links/{id}/read", tag = "links", params(("id" = Uuid, Path)),
+    responses((status = 200, body = Link), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+pub async fn mark_unread(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<Uuid>,
+) -> ApiResult<Json<Link>> {
+    if principal.is_teacher() {
+        return Err(ApiError::forbidden("students mark links as read"));
+    }
+    let tree = Tree::load(&state.db).await?;
+    load(&state, &principal, id, &tree).await?;
+    sqlx::query("DELETE FROM link_reads WHERE link_id = $1 AND student_id = $2")
+        .bind(id)
+        .bind(principal.id)
+        .execute(&state.db)
+        .await?;
+    Ok(Json(load(&state, &principal, id, &tree).await?))
 }
 
 #[cfg(test)]

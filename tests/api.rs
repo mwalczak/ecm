@@ -884,3 +884,35 @@ async fn groups_share_with_active_members(db: PgPool) {
         events["items"].as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();
     assert_eq!(actions, ["group.member_resumed", "group.member_paused", "group.member_added"]);
 }
+
+#[sqlx::test]
+async fn students_mark_links_read(db: PgPool) {
+    let app = TestApp::new(db);
+    let teacher = app.teacher().await;
+    let (ola_id, ola) = app.student(&teacher, "ola@example.com", json!({ "name": "Ola" })).await;
+    let (_, piotr) = app.student(&teacher, "piotr@example.com", json!({})).await;
+    let (_, link) = app
+        .post("/v1/links", &teacher, json!({ "url": "https://example.org/read", "title": "Read me", "audience": "selected_students", "student_ids": [ola_id] }))
+        .await;
+    let read = format!("/v1/links/{}/read", link["id"].as_str().unwrap());
+
+    let (s, marked) = app.call(Method::PUT, &read, Some(&ola), None).await;
+    assert_eq!(s, StatusCode::OK, "{marked}");
+    assert!(marked["read_at"].is_string());
+    let (_, again) = app.call(Method::PUT, &read, Some(&ola), None).await;
+    assert_eq!(again["read_at"], marked["read_at"], "marking again keeps the first time");
+    let (_, theirs) = app.get("/v1/links", &ola).await;
+    assert!(theirs[0]["read_at"].is_string());
+
+    let (_, all) = app.get("/v1/links", &teacher).await;
+    assert_eq!(all[0]["read_by"], json!([{ "id": ola_id, "name": "Ola" }]));
+    let (s, _) = app.call(Method::PUT, &read, Some(&teacher), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "teachers don't mark links read");
+    let (s, _) = app.call(Method::PUT, &read, Some(&piotr), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "not shared with Piotr");
+
+    let (s, unread) = app.call(Method::DELETE, &read, Some(&ola), None).await;
+    assert_eq!((s, &unread["read_at"]), (StatusCode::OK, &Value::Null));
+    let (_, all) = app.get("/v1/links", &teacher).await;
+    assert_eq!(all[0]["read_by"], json!([]));
+}

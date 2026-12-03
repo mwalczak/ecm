@@ -96,6 +96,7 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(groups::update_member, groups::remove))
         .routes(routes!(links::list, links::create))
         .routes(routes!(links::update, links::delete))
+        .routes(routes!(links::mark_read, links::mark_unread))
         .routes(routes!(learning::context))
         .routes(routes!(learning::progress))
         .routes(routes!(learning::mistakes))
