@@ -19,6 +19,9 @@ pub struct Info {
     pub teacher_guide_url: Option<String>,
     /// The guide for an agent with a student's key: do assigned exercises and readings, check them, vocabulary.
     pub student_guide_url: Option<String>,
+    /// Whether new students get a welcome e-mail with their key when a teacher adds them. When off, they sign in
+    /// with Google.
+    pub welcome_emails: bool,
 }
 
 /// Where the API lives.
@@ -37,5 +40,6 @@ pub async fn info(State(state): State<AppState>) -> Json<Info> {
         agent_guide_url: url(&super::guide_path("ecm-lesson-prep")),
         teacher_guide_url: url(&super::guide_path("ecm-teacher")),
         student_guide_url: url(&super::guide_path("ecm-student")),
+        welcome_emails: state.welcome_emails,
     })
 }

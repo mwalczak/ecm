@@ -98,12 +98,15 @@ jobs:
           # Registration is open: anyone who signs in with Google joins as a student. (The OPEN_REGISTRATION
           # repository variable is ignored; set this to 'false' to close it again.)
           OPEN_REGISTRATION: 'true'
+          # Welcome e-mails with a key are off for now: students sign in with Google. 'true' turns them back on.
+          WELCOME_EMAILS: 'false'
         run: |
           # k8s.yaml starts with the Namespace, so apply creates it before the Secret below.
           {
             sed -e "s|IMAGE_PLACEHOLDER|${IMAGE}:${TAG}|" -e "s|DEPLOY_ID_PLACEHOLDER|\"${SHA}-${GITHUB_RUN_ID}\"|" \
                 -e "s|HOST_PLACEHOLDER|${API_HOST}|g" -e "s|GOOGLE_CLIENT_ID_PLACEHOLDER|${GOOGLE_CLIENT_ID}|" \
-                -e "s|OPEN_REGISTRATION_PLACEHOLDER|${OPEN_REGISTRATION}|" k8s.yaml
+                -e "s|OPEN_REGISTRATION_PLACEHOLDER|${OPEN_REGISTRATION}|" \
+                -e "s|WELCOME_EMAILS_PLACEHOLDER|${WELCOME_EMAILS}|" k8s.yaml
             echo '---'
             kubectl create secret generic ecm --namespace ecm --dry-run=client -o yaml \
               --from-literal=POSTGRES_PASSWORD="$POSTGRES_PASSWORD" \

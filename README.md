@@ -114,6 +114,7 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings
 
 | `GOOGLE_CLIENT_ID` | OAuth client ID for sign-in with Google (see below). Without it, `POST /v1/auth/google` answers 503 and `GET /v1/auth/config` returns `null` |
 | `OPEN_REGISTRATION` | `true` (default): someone unknown who signs in with Google joins as a student. `false`: only users the teacher added (403 for others) |
+| `WELCOME_EMAILS` | `true` (default): a student added by a teacher (unless `send_key` is false), and a teacher from `TEACHER_EMAILS` without a key, get an e-mail with a key. `false`: no welcome e-mails; people sign in with Google |
 
 Without SMTP, e-mails are only logged; their bodies (which can contain keys) appear only at `RUST_LOG=debug`.
 
@@ -144,6 +145,7 @@ Repository settings → Secrets and variables → Actions:
 | `SMTP_HOST`, `MAIL_FROM` | Optional; default `smtp.gmail.com` and `ECM <SMTP_USERNAME>` |
 | `GOOGLE_CLIENT_ID` | Optional; turns on sign-in with Google (it isn't secret) |
 | `OPEN_REGISTRATION` | Not read for now: the deploy workflow keeps registration open. To close it, set `OPEN_REGISTRATION: 'false'` in `.github/workflows/deploy.yml` |
+| `WELCOME_EMAILS` | `true` (default): students a teacher adds, and new teachers, get an e-mail with a key. The deploy sets `false` for now: they sign in with Google instead |
 
 For Gmail as the SMTP server, create an app password at https://myaccount.google.com/apppasswords (2-Step
 Verification must be on) and use its 16 letters, without spaces, as `SMTP_PASSWORD`.

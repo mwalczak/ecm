@@ -16,6 +16,8 @@ pub struct Config {
     pub google_client_id: Option<String>,
     /// Whether people unknown to ECM can join as students by signing in with Google. Default `true`.
     pub open_registration: bool,
+    /// Whether new students (added by a teacher) and new teachers get a welcome e-mail with a key. Default `true`.
+    pub welcome_emails: bool,
 }
 
 impl Config {
@@ -34,19 +36,25 @@ impl Config {
                 .context("RATE_LIMIT_PER_MINUTE")?
                 .unwrap_or(600),
             google_client_id: var("GOOGLE_CLIENT_ID"),
-            open_registration: var("OPEN_REGISTRATION")
-                .map(|v| match v.trim().to_ascii_lowercase().as_str() {
-                    "true" | "1" | "yes" | "on" => Ok(true),
-                    "false" | "0" | "no" | "off" => Ok(false),
-                    _ => Err(anyhow::anyhow!("OPEN_REGISTRATION must be true or false, not {v:?}")),
-                })
-                .transpose()?
-                .unwrap_or(true),
+            open_registration: flag("OPEN_REGISTRATION", true)?,
+            welcome_emails: flag("WELCOME_EMAILS", true)?,
             mail_from: var("MAIL_FROM")
                 .or_else(|| var("SMTP_USERNAME").map(|u| format!("ECM <{u}>")))
                 .unwrap_or_else(|| "ECM <ecm@localhost>".to_owned()),
         })
     }
+}
+
+/// A true/false setting, with its default when unset.
+fn flag(name: &str, default: bool) -> Result<bool> {
+    var(name)
+        .map(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(anyhow::anyhow!("{name} must be true or false, not {v:?}")),
+        })
+        .transpose()
+        .map(|v| v.unwrap_or(default))
 }
 
 /// Where e-mails go. Without either setting, they are only logged.

@@ -96,6 +96,7 @@ spec:
             # Sign-in with Google (not secret). Empty GOOGLE_CLIENT_ID turns it off.
             - { name: GOOGLE_CLIENT_ID, value: "GOOGLE_CLIENT_ID_PLACEHOLDER" }
             - { name: OPEN_REGISTRATION, value: "OPEN_REGISTRATION_PLACEHOLDER" }
+            - { name: WELCOME_EMAILS, value: "WELCOME_EMAILS_PLACEHOLDER" }
             # Unique per workflow run, so re-running the deploy after changing secrets restarts the pod.
             - { name: DEPLOY_ID, value: DEPLOY_ID_PLACEHOLDER }
           ports:

@@ -117,7 +117,8 @@ pub struct CreateStudent {
     pub native_language: Option<String>,
     pub goals: Option<String>,
     pub notes: Option<String>,
-    /// E-mail the student a key. Default `true`.
+    /// E-mail the student a key. Default `true`; never while welcome e-mails are off (`welcome_emails` in
+    /// `GET /v1/info`): students then sign in with Google.
     pub send_key: Option<bool>,
 }
 
@@ -160,7 +161,7 @@ pub async fn create(
         }))
         .record(&mut *tx, (&principal).into())
         .await?;
-    let key = match body.send_key.unwrap_or(true) {
+    let key = match body.send_key.unwrap_or(true) && state.welcome_emails {
         true => Some(auth::create_key(&mut tx, student.id, Some("welcome e-mail"), (&principal).into()).await?),
         false => None,
     };

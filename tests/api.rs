@@ -42,6 +42,7 @@ impl TestApp {
             rate_limiter: Arc::new(ecm::ratelimit::RateLimiter::new(0)),
             google: Some(Arc::new(GoogleAuth::with_keys(CLIENT_ID.to_owned(), test_jwks()))),
             open_registration,
+            welcome_emails: true,
             teacher_emails: vec!["boss@example.com".to_owned()],
         };
         Self { router: ecm::app(state.clone()), state, mails }
@@ -224,6 +225,7 @@ async fn public_routes_and_auth(db: PgPool) {
             "agent_guide_url": "https://ecm.test/skills/ecm-lesson-prep/SKILL.md",
             "teacher_guide_url": "https://ecm.test/skills/ecm-teacher/SKILL.md",
             "student_guide_url": "https://ecm.test/skills/ecm-student/SKILL.md",
+            "welcome_emails": true,
         })
     );
 
@@ -1121,4 +1123,19 @@ async fn vocabulary_exercises(db: PgPool) {
     let (_, piotr) = app.student(&teacher, "piotr@example.com", json!({})).await;
     let (s, _) = app.post(&format!("/v1/students/{ola_id}/vocabulary/exercises"), &piotr, json!({})).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[sqlx::test]
+async fn welcome_emails_off(db: PgPool) {
+    let mut app = TestApp::new(db);
+    app.state.welcome_emails = false;
+    app.router = ecm::app(app.state.clone());
+    let teacher = app.teacher().await;
+    let (s, student) = app.post("/v1/students", &teacher, json!({ "email": "new@example.com" })).await;
+    assert_eq!(s, StatusCode::CREATED, "{student}");
+    assert!(app.mails.lock().unwrap().is_empty(), "no welcome e-mail");
+    let (_, keys) = app.get(&format!("/v1/students/{}/keys", student["id"].as_str().unwrap()), &teacher).await;
+    assert_eq!(keys, json!([]), "and no key made for one");
+    let (_, info) = app.call(Method::GET, "/v1/info", None, None).await;
+    assert_eq!(info["welcome_emails"], false);
 }

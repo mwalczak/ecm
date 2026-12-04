@@ -30,6 +30,8 @@ pub struct AppState {
     pub google: Option<Arc<google::GoogleAuth>>,
     /// Whether unknown Google users join as students (`OPEN_REGISTRATION`).
     pub open_registration: bool,
+    /// Whether new students and teachers are e-mailed a welcome with a key (`WELCOME_EMAILS`).
+    pub welcome_emails: bool,
     /// Teachers by configuration (`TEACHER_EMAILS`); the app can't make them students.
     pub teacher_emails: Vec<String>,
 }
@@ -70,6 +72,9 @@ pub async fn ensure_teachers(state: &AppState, emails: &[String]) -> anyhow::Res
             .fetch_one(&state.db)
             .await?;
         if had_key {
+            continue;
+        }
+        if !state.welcome_emails {
             continue;
         }
         if !state.mailer.delivers() {
