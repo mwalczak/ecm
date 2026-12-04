@@ -13,13 +13,17 @@ pub struct Info {
     pub docs_url: Option<String>,
     /// The OpenAPI document, e.g. for a custom GPT's actions.
     pub openapi_url: Option<String>,
-    /// The guide AI agents follow to prepare lessons and practise with a student.
+    /// The index of the AI agents' guides: it tells an agent which of the two below to follow.
     pub agent_guide_url: Option<String>,
+    /// The guide for an agent with a teacher's key: analyse students, write and assign exercises, grade.
+    pub teacher_guide_url: Option<String>,
+    /// The guide for an agent with a student's key: do assigned exercises and readings, check them, vocabulary.
+    pub student_guide_url: Option<String>,
 }
 
 /// Where the API lives.
 ///
-/// The API's public URLs: its base, docs, OpenAPI document and the guide for AI agents. No key needed.
+/// The API's public URLs: its base, docs, OpenAPI document and the guides for AI agents. No key needed.
 #[utoipa::path(
     get, operation_id = "getInfo", path = "/v1/info", tag = "info", security(()),
     responses((status = 200, body = Info))
@@ -30,6 +34,8 @@ pub async fn info(State(state): State<AppState>) -> Json<Info> {
         api_url: url(""),
         docs_url: url("/docs"),
         openapi_url: url("/openapi.json"),
-        agent_guide_url: url(super::AGENT_GUIDE_PATH),
+        agent_guide_url: url(&super::guide_path("ecm-lesson-prep")),
+        teacher_guide_url: url(&super::guide_path("ecm-teacher")),
+        student_guide_url: url(&super::guide_path("ecm-student")),
     })
 }

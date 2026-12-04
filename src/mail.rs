@@ -91,8 +91,12 @@ pub fn welcome_mail(public_url: Option<&str>, email: &str, name: Option<&str>, r
         Role::Teacher => "You are a teacher in ECM, the English practice API.",
         Role::Student => "Your teacher added you to ECM, where you practise English with exercises made for you.",
     };
+    let guide = match role {
+        Role::Teacher => "ecm-teacher",
+        Role::Student => "ecm-student",
+    };
     let docs = public_url.map_or_else(String::new, |url| {
-        format!("\nAPI documentation: {url}/docs\nFor your AI agent: {url}/skills/ecm-lesson-prep/SKILL.md\n")
+        format!("\nAPI documentation: {url}/docs\nFor your AI agent: {url}/skills/{guide}/SKILL.md\n")
     });
     Mail {
         to: email.to_owned(),

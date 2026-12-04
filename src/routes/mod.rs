@@ -42,10 +42,10 @@ gap-fill answers are graded at once; open answers wait for the teacher. Every an
 student's mistakes can shape the next lesson.\n\n\
 Authenticate every `/v1` request with `Authorization: Bearer <key>`. Teachers and students both have keys and can \
 create more, e.g. one per AI agent. People get their first key by e-mail when the teacher adds them, or by signing \
-in with Google in the web app (`POST /v1/auth/google`), which also lets new students join. An agent with a teacher's key prepares and assigns exercises for any student; \
-with a student's key, it prepares exercises for that student only. Each key can make `RATE_LIMIT_PER_MINUTE` \
+in with Google in the web app (`POST /v1/auth/google`), which also lets new students join. An agent with a teacher's key prepares, assigns and reviews exercises for any student; \
+with a student's key, it helps that student do and check their own work. Each key can make `RATE_LIMIT_PER_MINUTE` \
 requests a minute (600 by default); beyond that the API answers 429 with `Retry-After`.\n\n\
-Agents: start with `GET /v1/students/{id}/context` (`me` for students) and read `/skills/ecm-lesson-prep/SKILL.md`.",
+Agents: with a teacher's key read `/skills/ecm-teacher/SKILL.md`, with a student's key `/skills/ecm-student/SKILL.md`.",
     ),
     modifiers(&BearerAuth),
     security(("api_key" = [])),
@@ -155,27 +155,36 @@ pub fn openapi(public_url: Option<&str>) -> utoipa::openapi::OpenApi {
 
 pub fn app(state: AppState) -> Router {
     let doc = openapi(state.public_url.as_deref()).to_json().expect("OpenAPI document serializes");
-    let guide = agent_guide(state.public_url.as_deref());
+    let guides = AGENT_GUIDES.map(|(name, text)| (guide_path(name), fill_url(text, state.public_url.as_deref())));
     let (router, _) = api_router().split_for_parts();
+    let router = guides.into_iter().fold(router, |router, (path, text)| {
+        router
+            .route(&path, get(move || async move { ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], text) }))
+    });
     router
         .route("/healthz", get(|| async { "ok" }))
         .route("/openapi.json", get(move || async move { ([(header::CONTENT_TYPE, "application/json")], doc) }))
         .route("/", get(|| async { axum::response::Redirect::to("/docs") }))
         .route("/docs", get(docs))
-        // How an AI agent prepares the next lesson from a student's history, with this server's URL filled in.
-        .route(
-            AGENT_GUIDE_PATH,
-            get(move || async move { ([(header::CONTENT_TYPE, "text/markdown; charset=utf-8")], guide) }),
-        )
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
-pub const AGENT_GUIDE_PATH: &str = "/skills/ecm-lesson-prep/SKILL.md";
+/// The guides AI agents follow, served at `/skills/<name>/SKILL.md` with this server's URL filled in: one for a
+/// teacher's key (prepare, assign, review), one for a student's (do the work, check it, readings, vocabulary), and an
+/// index at the original address that says which to read.
+pub const AGENT_GUIDES: [(&str, &str); 3] = [
+    ("ecm-lesson-prep", include_str!("../../.claude/skills/ecm-lesson-prep/SKILL.md")),
+    ("ecm-teacher", include_str!("../../.claude/skills/ecm-teacher/SKILL.md")),
+    ("ecm-student", include_str!("../../.claude/skills/ecm-student/SKILL.md")),
+];
 
-/// The agents' guide, with `<ECM_URL>` replaced by the API's public URL when it is known.
-pub fn agent_guide(public_url: Option<&str>) -> String {
-    let guide = include_str!("../../.claude/skills/ecm-lesson-prep/SKILL.md");
+pub fn guide_path(name: &str) -> String {
+    format!("/skills/{name}/SKILL.md")
+}
+
+/// A guide with `<ECM_URL>` replaced by the API's public URL when it is known.
+fn fill_url(guide: &str, public_url: Option<&str>) -> String {
     match public_url {
         Some(url) => guide.replace("<ECM_URL>", url),
         None => guide.to_owned(),
@@ -239,9 +248,11 @@ impl UserRef {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn agent_guide_without_a_public_url_keeps_the_placeholder() {
-        let guide = super::agent_guide(None);
-        assert!(guide.contains("<ECM_URL>/docs"));
-        assert!(super::agent_guide(Some("https://x.test")).contains("https://x.test/openapi.json"));
+    fn agent_guides_fill_in_the_url_when_known() {
+        for (name, guide) in super::AGENT_GUIDES {
+            assert!(guide.starts_with(&format!("---\nname: {name}\n")), "{name}: front matter names the skill");
+            assert!(super::fill_url(guide, None).contains("<ECM_URL>"));
+            assert!(!super::fill_url(guide, Some("https://x.test")).contains("<ECM_URL>"));
+        }
     }
 }

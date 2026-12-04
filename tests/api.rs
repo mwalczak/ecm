@@ -196,13 +196,22 @@ async fn public_routes_and_auth(db: PgPool) {
     assert!(doc["paths"]["/v1/students/{id}/context"]["get"].is_object());
     let (s, _) = app.call(Method::GET, "/", None, None).await;
     assert_eq!(s, StatusCode::SEE_OTHER, "the root leads to the docs");
-    let (s, skill) = app.call(Method::GET, "/skills/ecm-lesson-prep/SKILL.md", None, None).await;
-    assert_eq!(s, StatusCode::OK);
-    let skill = skill.as_str().unwrap();
-    assert!(skill.starts_with("---\nname: ecm-lesson-prep"));
-    assert!(skill.contains("at `https://ecm.test` (docs: `https://ecm.test/docs`"), "the guide names this server");
-    assert!(!skill.contains("<ECM_URL>"));
-    assert!(skill.contains("## 4. Practising with a student"));
+    let guide = async |name: &str| {
+        let (s, text) = app.call(Method::GET, &format!("/skills/{name}/SKILL.md"), None, None).await;
+        assert_eq!(s, StatusCode::OK, "{name}");
+        let text = text.as_str().unwrap().to_owned();
+        assert!(text.starts_with(&format!("---\nname: {name}\n")));
+        assert!(!text.contains("<ECM_URL>"), "{name} names this server");
+        text
+    };
+    let index = guide("ecm-lesson-prep").await;
+    assert!(index.contains("https://ecm.test/skills/ecm-teacher/SKILL.md"));
+    assert!(index.contains("https://ecm.test/skills/ecm-student/SKILL.md"));
+    let teacher = guide("ecm-teacher").await;
+    assert!(teacher.contains("at `https://ecm.test` (docs: `https://ecm.test/docs`"));
+    assert!(teacher.contains("## 4. Assign") && teacher.contains("## 5. Review"));
+    let student = guide("ecm-student").await;
+    assert!(student.contains("## 4. Check") && student.contains("## 3. Readings"));
 
     let (s, info) = app.call(Method::GET, "/v1/info", None, None).await;
     assert_eq!(s, StatusCode::OK, "no key needed");
@@ -213,6 +222,8 @@ async fn public_routes_and_auth(db: PgPool) {
             "docs_url": "https://ecm.test/docs",
             "openapi_url": "https://ecm.test/openapi.json",
             "agent_guide_url": "https://ecm.test/skills/ecm-lesson-prep/SKILL.md",
+            "teacher_guide_url": "https://ecm.test/skills/ecm-teacher/SKILL.md",
+            "student_guide_url": "https://ecm.test/skills/ecm-student/SKILL.md",
         })
     );
 

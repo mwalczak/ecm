@@ -8,8 +8,14 @@ read the OpenAPI document.
 Rust · Axum · SQLx · Postgres 17 · a small distroless image. Same foundations as [PMO](https://github.com/mwalczak/pmo).
 
 - **API docs:** `https://<API_HOST>/` (→ `/docs`) · **OpenAPI:** `https://<API_HOST>/openapi.json`
-- **For agents preparing lessons:** the [`ecm-lesson-prep` skill](.claude/skills/ecm-lesson-prep/SKILL.md), also
-  served at `https://<API_HOST>/skills/ecm-lesson-prep/SKILL.md` with the API's address (`PUBLIC_URL`) filled in.
+- **For AI agents:** two skills, each served at `https://<API_HOST>/skills/<name>/SKILL.md` with the API's address
+  (`PUBLIC_URL`) filled in:
+  - [`ecm-teacher`](.claude/skills/ecm-teacher/SKILL.md), for a teacher's key: analyse students, write and assign
+    exercises, grade open answers.
+  - [`ecm-student`](.claude/skills/ecm-student/SKILL.md), for a student's key: do assigned exercises and readings,
+    check the answers and go through mistakes, practise vocabulary.
+  - [`ecm-lesson-prep`](.claude/skills/ecm-lesson-prep/SKILL.md), the original address, is now an index pointing to
+    both.
   It covers teachers' agents and students' own tutoring agents
 
 ## Concepts
