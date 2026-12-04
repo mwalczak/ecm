@@ -201,12 +201,16 @@ pub async fn submit(
         .execute(&mut *tx)
         .await?;
     let mut score = Score::default();
+    let mut words: Vec<(String, bool)> = Vec::new();
     for (position, item) in exercise.items.0.iter().enumerate() {
         let answer = given.get(item.id.as_str()).copied().unwrap_or("");
         let (text, mut correct) = item.grade(answer);
         // An open item left blank needs no teacher.
         if correct.is_none() && text.is_empty() {
             correct = Some(false);
+        }
+        if let Some(right) = correct {
+            words.push((item.id.clone(), right));
         }
         match correct {
             Some(true) => score.correct += 1,
@@ -233,6 +237,8 @@ pub async fn submit(
         .await?;
     }
     score.total = exercise.items.0.len() as i64;
+    // Answers to a vocabulary exercise count as practice of those words.
+    super::vocabulary::record_answers(&mut tx, principal.id, &words).await?;
     if score.pending == 0 {
         sqlx::query("UPDATE attempts SET reviewed_at = now() WHERE id = $1").bind(attempt_id).execute(&mut *tx).await?;
     }

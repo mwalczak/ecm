@@ -1053,3 +1053,72 @@ async fn key_words_and_vocabulary(db: PgPool) {
     let (_, all) = app.get("/v1/students/me/vocabulary", &ola).await;
     assert_eq!(all["items"].as_array().unwrap().len(), 1);
 }
+
+#[sqlx::test]
+async fn vocabulary_exercises(db: PgPool) {
+    let app = TestApp::new(db);
+    let teacher = app.teacher().await;
+    let (s, _) = app.post("/v1/categories", &teacher, json!({ "name": "Vocabulary" })).await;
+    assert_eq!(s, StatusCode::CREATED);
+    let (ola_id, ola) = app.student(&teacher, "ola@example.com", json!({ "level": "B2" })).await;
+    let (s, empty) = app.post("/v1/students/me/vocabulary/exercises", &ola, json!({})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{empty}");
+
+    let words = [
+        json!({ "word": "solemn", "meaning": "serious", "example": "Parts of the day are Solemn." }),
+        json!({ "word": "reluctant", "meaning": "not wanting to do something" }),
+        json!({ "word": "thrive" }),
+    ];
+    let mut ids = Vec::new();
+    for w in words {
+        let (s, added) = app.post("/v1/students/me/vocabulary", &ola, w).await;
+        assert_eq!(s, StatusCode::CREATED);
+        ids.push(added["id"].as_str().unwrap().to_owned());
+    }
+    // "thrive" has been practised already, so two words leave it out.
+    app.post(&format!("/v1/vocabulary/{}/reviews", ids[2]), &ola, json!({ "remembered": true })).await;
+    let (s, _) = app.post("/v1/students/me/vocabulary/exercises", &ola, json!({ "count": 31 })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, exercise) = app.post("/v1/students/me/vocabulary/exercises", &ola, json!({ "count": 2 })).await;
+    assert_eq!(s, StatusCode::CREATED, "{exercise}");
+    assert_eq!((exercise["level"].as_str(), exercise["category"]["slug"].as_str()), (Some("B2"), Some("vocabulary")));
+    let items = exercise["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let item = |word: &str| items.iter().find(|i| i["id"] == format!("v-{word}")).unwrap();
+    let gap = item(&ids[0]);
+    assert_eq!(
+        (gap["type"].as_str(), gap["prompt"].as_str()),
+        (Some("gap_fill"), Some("Complete the sentence: Parts of the day are ___."))
+    );
+    assert_eq!(gap["answers"], json!(["Solemn"]), "graded ignoring case");
+    let choice = item(&ids[1]);
+    assert_eq!(choice["type"], "multiple_choice");
+    assert_eq!(choice["options"].as_array().unwrap().len(), 3, "the word and her other two words");
+
+    // Answering counts as practice: right moves "solemn" on, a wrong choice sends "reluctant" back.
+    let id = exercise["id"].as_str().unwrap();
+    let correct = choice["correct_option_id"].as_str().unwrap();
+    let wrong = if correct == "a" { "b" } else { "a" };
+    let answers = json!({ "answers": [
+        { "item_id": gap["id"], "answer": "solemn" },
+        { "item_id": choice["id"], "answer": wrong }
+    ] });
+    let (s, attempt) = app.post(&format!("/v1/exercises/{id}/attempts"), &ola, answers).await;
+    assert_eq!(s, StatusCode::CREATED, "{attempt}");
+    let (_, list) = app.get("/v1/students/me/vocabulary", &ola).await;
+    let stage = |id: &str| {
+        let w = list["items"].as_array().unwrap().iter().find(|w| w["id"] == id).unwrap();
+        (w["stage"].as_i64().unwrap(), w["reviews"].as_i64().unwrap(), w["lapses"].as_i64().unwrap())
+    };
+    assert_eq!(stage(&ids[0]), (1, 1, 0));
+    assert_eq!(stage(&ids[1]), (0, 1, 1));
+
+    // The teacher can make one for her too; others can't.
+    let (s, made) =
+        app.post(&format!("/v1/students/{ola_id}/vocabulary/exercises"), &teacher, json!({ "count": 1 })).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    assert_eq!(made["items"].as_array().unwrap().len(), 1);
+    let (_, piotr) = app.student(&teacher, "piotr@example.com", json!({})).await;
+    let (s, _) = app.post(&format!("/v1/students/{ola_id}/vocabulary/exercises"), &piotr, json!({})).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}

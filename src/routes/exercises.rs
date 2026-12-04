@@ -351,6 +351,11 @@ pub async fn create(
     principal: Principal,
     Json(body): Json<CreateExercise>,
 ) -> ApiResult<(StatusCode, Json<Exercise>)> {
+    Ok((StatusCode::CREATED, Json(insert_exercise(&state, &principal, body).await?)))
+}
+
+/// Creates an exercise and its assignments, as `POST /v1/exercises` does.
+pub async fn insert_exercise(state: &AppState, principal: &Principal, body: CreateExercise) -> ApiResult<Exercise> {
     let students = match principal.is_teacher() {
         true => body.assign_to.clone(),
         false if body.assign_to.iter().all(|&s| s == principal.id) && body.assign_to_groups.is_empty() => {
@@ -376,12 +381,12 @@ pub async fn create(
     fields.check()?;
     let id = Uuid::now_v7();
     let mut tx = state.db.begin().await?;
-    fields.save(&mut tx, id, Some(principal.id), &principal).await?;
+    fields.save(&mut tx, id, Some(principal.id), principal).await?;
     let from_groups = super::groups::active_members(&mut tx, &body.assign_to_groups).await?;
     let students = super::groups::merge(students, from_groups);
-    assignments::insert(&mut tx, &principal, id, &students, body.due_on, non_blank(body.note)).await?;
+    assignments::insert(&mut tx, principal, id, &students, body.due_on, non_blank(body.note)).await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(load_row(&state, &principal, &id.to_string()).await?.into_api(&tree))))
+    Ok(load_row(state, principal, &id.to_string()).await?.into_api(&tree))
 }
 
 /// Get an exercise.

@@ -124,7 +124,9 @@ near-copy; `GET /v1/exercises?student=<id>` lists what a student already has.
 
 **Vocabulary lists.** `GET /v1/students/{id}/vocabulary` (`?due=true` for today's words) lists a student's words;
 `POST /v1/students/{id}/vocabulary {"word": "…", "meaning": "…", "example": "…"}` adds one for them (409 if already
-there). The student practises them as flash cards in the web app or with their own agent.
+there). The student practises them as flash cards in the web app or with their own agent. For a quick quiz,
+`POST /v1/students/{id}/vocabulary/exercises {"count": 10, "due_on": "…"}` makes and assigns an exercise from the
+words they have practised least; their answers count as practice of those words.
 
 Fix a mistake in an exercise with `PATCH /v1/exercises/{id}` (`items` replaces all items; past attempts keep their
 copy).

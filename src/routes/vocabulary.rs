@@ -6,14 +6,19 @@ use sqlx::{Postgres, QueryBuilder};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
-use super::{Page, Paging, UserRef, students};
+use super::{
+    Page, Paging, UserRef,
+    exercises::{CreateExercise, Exercise, insert_exercise},
+    students,
+};
 use crate::{
     AppState,
     auth::Principal,
     error::{ApiError, ApiResult, ErrorBody},
     events::{Diff, Event},
     extract::{Json, Path, Query},
-    models::non_blank,
+    items::{ItemInput, OptionInput},
+    models::{ItemType, Level, non_blank},
 };
 
 /// Days until the next review after remembering a word at each stage (1 to 5).
@@ -322,6 +327,186 @@ pub async fn review(
     Ok(Json(load(&state, &principal, id).await?))
 }
 
+/// Item ids in vocabulary exercises: `v-<word id>`, so answers can count as practice of the word.
+const ITEM_PREFIX: &str = "v-";
+
+#[derive(Deserialize, ToSchema)]
+pub struct CreateVocabularyExercise {
+    /// How many words, 1 to 30 (default 10). The least practised words are chosen, at random among equals.
+    pub count: Option<i64>,
+    pub due_on: Option<NaiveDate>,
+    pub note: Option<String>,
+}
+
+/// Make an exercise from a student's vocabulary.
+///
+/// Takes the `count` words practised the fewest times so far (ties at random) and makes one question per word: the
+/// word's example sentence with a gap, choosing the word for its meaning, or writing a sentence with it. The exercise
+/// is assigned to the student, in the `vocabulary` category at their level. Answering it counts as practising the
+/// words, as flash cards do: right moves a word up, wrong sends it back to tomorrow.
+#[utoipa::path(
+    post, operation_id = "createVocabularyExercise", path = "/v1/students/{id}/vocabulary/exercises",
+    tag = "vocabulary", params(("id" = String, Path, description = "Student id, or `me`")),
+    request_body = CreateVocabularyExercise,
+    responses((status = 201, body = Exercise), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+pub async fn create_exercise(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<String>,
+    Json(body): Json<CreateVocabularyExercise>,
+) -> ApiResult<(StatusCode, Json<Exercise>)> {
+    let student = students::load(&state, &principal, &id).await?;
+    let count = body.count.unwrap_or(10);
+    if !(1..=30).contains(&count) {
+        return Err(ApiError::bad_request("count must be 1 to 30"));
+    }
+    let all: Vec<VocabularyWord> =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!("{SELECT} WHERE v.student_id = $1 ORDER BY v.reviews, random()")))
+            .bind(student.id)
+            .fetch_all(&state.db)
+            .await?;
+    if all.is_empty() {
+        return Err(ApiError::bad_request("the vocabulary list is empty: add some words first"));
+    }
+    let chosen = &all[..all.len().min(count as usize)];
+    let others: Vec<&str> = all.iter().map(|w| w.word.as_str()).collect();
+    let items = chosen.iter().map(|w| question(w, &others, &mut |n| (rand::random::<u64>() % n as u64) as usize));
+    let most = chosen.iter().map(|w| w.reviews).max().unwrap_or(0);
+    let exercise = CreateExercise {
+        category: "vocabulary".to_owned(),
+        slug: None,
+        level: student.level.unwrap_or(Level::B1),
+        level_max: None,
+        title: format!("My words: {} to practise", chosen.len()),
+        description: Some("Words from your vocabulary list that you have practised least.".to_owned()),
+        passage: None,
+        media_url: None,
+        key_words: Vec::new(),
+        l1: None,
+        items: items.collect(),
+        rationale: Some(format!(
+            "Made from the vocabulary list: the {} least practised words (practised at most {most} times so far).",
+            chosen.len()
+        )),
+        assign_to: vec![student.id],
+        assign_to_groups: Vec::new(),
+        due_on: body.due_on,
+        note: body.note,
+    };
+    Ok((StatusCode::CREATED, Json(insert_exercise(&state, &principal, exercise).await?)))
+}
+
+/// One question about a word: its example with a gap, choosing it by its meaning among the student's other words, or
+/// (with neither) using it in a sentence. `pick(n)` returns a random index below `n`.
+fn question(w: &VocabularyWord, words: &[&str], pick: &mut dyn FnMut(usize) -> usize) -> ItemInput {
+    let explanation = Some(match &w.meaning {
+        Some(m) => format!("“{}”: {m}", w.word),
+        None => format!("“{}”", w.word),
+    });
+    let item = |item_type, prompt: String| ItemInput {
+        id: Some(format!("{ITEM_PREFIX}{}", w.id)),
+        item_type,
+        skill: Some("vocabulary".to_owned()),
+        prompt,
+        options: Vec::new(),
+        correct_option_id: None,
+        answers: Vec::new(),
+        hint: None,
+        explanation: explanation.clone(),
+        l1_note: None,
+    };
+    if let Some((gapped, found)) = w.example.as_deref().and_then(|e| gap(e, &w.word)) {
+        // Graded ignoring case, so the word as written in the sentence is enough.
+        let answers = vec![found];
+        let hint = w.meaning.clone().or_else(|| first_letter(&w.word));
+        return ItemInput { answers, hint, ..item(ItemType::GapFill, format!("Complete the sentence: {gapped}")) };
+    }
+    if let Some(meaning) = &w.meaning {
+        let lower = w.word.to_lowercase();
+        let mut pool: Vec<&str> = words.iter().copied().filter(|o| o.to_lowercase() != lower).collect();
+        let mut options = vec![w.word.clone()];
+        while options.len() < 4 && !pool.is_empty() {
+            options.push(pool.swap_remove(pick(pool.len())).to_owned());
+        }
+        if options.len() == 1 {
+            return ItemInput {
+                answers: vec![w.word.clone()],
+                hint: first_letter(&w.word),
+                ..item(ItemType::GapFill, format!("Write the word or phrase that means “{meaning}”."))
+            };
+        }
+        let correct = pick(options.len());
+        options.swap(0, correct);
+        let correct_option_id = Some(((b'a' + correct as u8) as char).to_string());
+        return ItemInput {
+            options: options.into_iter().map(|text| OptionInput { id: None, text }).collect(),
+            correct_option_id,
+            ..item(ItemType::MultipleChoice, format!("Which means “{meaning}”?"))
+        };
+    }
+    ItemInput {
+        answers: vec![format!("(A sentence using “{}”.)", w.word)],
+        ..item(ItemType::Open, format!("Write a sentence with “{}”.", w.word))
+    }
+}
+
+fn first_letter(word: &str) -> Option<String> {
+    let first = word.chars().next()?;
+    Some(format!("It starts with “{first}” ({} letters).", word.chars().filter(|c| c.is_alphabetic()).count()))
+}
+
+/// The sentence with the word (whole word, ignoring case) replaced by a gap, and the word as written there.
+fn gap(sentence: &str, word: &str) -> Option<(String, String)> {
+    let target = word.trim().to_lowercase();
+    let len = word.trim().len();
+    if target.is_empty() {
+        return None;
+    }
+    let is_word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric());
+    for (i, _) in sentence.char_indices() {
+        let Some(candidate) = sentence.get(i..i + len) else { continue };
+        if candidate.to_lowercase() == target
+            && !is_word(sentence[..i].chars().next_back())
+            && !is_word(sentence[i + len..].chars().next())
+        {
+            return Some((format!("{}___{}", &sentence[..i], &sentence[i + len..]), candidate.to_owned()));
+        }
+    }
+    None
+}
+
+/// Counts the answers to a vocabulary exercise as practice of its words (a student's own words only).
+pub async fn record_answers(
+    db: &mut sqlx::PgConnection,
+    student_id: Uuid,
+    answers: &[(String, bool)],
+) -> ApiResult<()> {
+    let today = Utc::now().date_naive();
+    for (item_id, remembered) in answers {
+        let Some(id) = item_id.strip_prefix(ITEM_PREFIX).and_then(|id| Uuid::parse_str(id).ok()) else { continue };
+        let stage: Option<i16> = sqlx::query_scalar("SELECT stage FROM vocabulary WHERE id = $1 AND student_id = $2")
+            .bind(id)
+            .bind(student_id)
+            .fetch_optional(&mut *db)
+            .await?;
+        let Some(stage) = stage else { continue };
+        let (stage, due_on) = schedule(stage, *remembered, today);
+        sqlx::query(
+            "UPDATE vocabulary SET stage = $2, due_on = $3, reviews = reviews + 1, lapses = lapses + $4,
+                    last_reviewed_at = now()
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(stage)
+        .bind(due_on)
+        .bind(i32::from(!remembered))
+        .execute(&mut *db)
+        .await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +518,13 @@ mod tests {
         assert_eq!(schedule(2, true, today), (3, NaiveDate::from_ymd_opt(2026, 12, 10).unwrap()));
         assert_eq!(schedule(5, true, today), (5, NaiveDate::from_ymd_opt(2027, 1, 2).unwrap()));
         assert_eq!(schedule(4, false, today), (0, NaiveDate::from_ymd_opt(2026, 12, 4).unwrap()));
+    }
+
+    #[test]
+    fn gaps_take_the_whole_word() {
+        let s = "Parts of it are Solemn, but solemnly so.";
+        assert_eq!(gap(s, "solemn"), Some(("Parts of it are ___, but solemnly so.".into(), "Solemn".into())));
+        assert_eq!(gap("Hold your ground.", "hold your ground"), Some(("___.".into(), "Hold your ground".into())));
+        assert_eq!(gap("Ungrounded.", "ground"), None);
     }
 }

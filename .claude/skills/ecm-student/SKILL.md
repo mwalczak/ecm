@@ -90,6 +90,10 @@ session, mention new feedback and go through it.
 3. Record it: `POST /v1/vocabulary/{id}/reviews {"remembered": true}` (or `false`). Remembered words come back later
    and later; forgotten ones come back tomorrow.
 
+For a quiz instead of flash cards, `POST /v1/students/me/vocabulary/exercises {"count": 10}` makes an exercise from
+the words practised least so far (one question per word: the example sentence with a gap, or choosing the word for its
+meaning). Do it like any exercise (section 2); the answers count as practice of those words.
+
 The student can add words (`POST /v1/students/me/vocabulary`), fix one (`PATCH /v1/vocabulary/{id}`) or remove one
 (`DELETE /v1/vocabulary/{id}`); ask before changing their list.
 

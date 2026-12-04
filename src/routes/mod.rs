@@ -115,6 +115,7 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(vocabulary::list, vocabulary::add))
         .routes(routes!(vocabulary::update, vocabulary::delete))
         .routes(routes!(vocabulary::review))
+        .routes(routes!(vocabulary::create_exercise))
         .routes(routes!(events::list))
 }
 
