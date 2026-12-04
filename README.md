@@ -143,7 +143,7 @@ Repository settings → Secrets and variables → Actions:
 | `SMTP_USERNAME` | e.g. `you@gmail.com` |
 | `SMTP_HOST`, `MAIL_FROM` | Optional; default `smtp.gmail.com` and `ECM <SMTP_USERNAME>` |
 | `GOOGLE_CLIENT_ID` | Optional; turns on sign-in with Google (it isn't secret) |
-| `OPEN_REGISTRATION` | Optional; `false` closes joining with Google to people the teacher hasn't added. Default `true` |
+| `OPEN_REGISTRATION` | Not read for now: the deploy workflow keeps registration open. To close it, set `OPEN_REGISTRATION: 'false'` in `.github/workflows/deploy.yml` |
 
 For Gmail as the SMTP server, create an app password at https://myaccount.google.com/apppasswords (2-Step
 Verification must be on) and use its 16 letters, without spaces, as `SMTP_PASSWORD`.
