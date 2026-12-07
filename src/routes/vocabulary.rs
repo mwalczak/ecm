@@ -371,7 +371,9 @@ pub async fn create_exercise(
     }
     let chosen = &all[..all.len().min(count as usize)];
     let others: Vec<&str> = all.iter().map(|w| w.word.as_str()).collect();
-    let items = chosen.iter().map(|w| question(w, &others, &mut |n| (rand::random::<u64>() % n as u64) as usize));
+    let mut pick = |n: usize| (rand::random::<u64>() % n as u64) as usize;
+    let items: Vec<ItemInput> = chosen.iter().map(|w| question(w, &others, &mut pick)).collect();
+    let word_bank = bank(&items, &others, &mut pick);
     let most = chosen.iter().map(|w| w.reviews).max().unwrap_or(0);
     let exercise = CreateExercise {
         category: "vocabulary".to_owned(),
@@ -383,8 +385,9 @@ pub async fn create_exercise(
         passage: None,
         media_url: None,
         key_words: Vec::new(),
+        word_bank,
         l1: None,
-        items: items.collect(),
+        items,
         rationale: Some(format!(
             "Made from the vocabulary list: the {} least practised words (practised at most {most} times so far).",
             chosen.len()
@@ -449,6 +452,30 @@ fn question(w: &VocabularyWord, words: &[&str], pick: &mut dyn FnMut(usize) -> u
         answers: vec![format!("(A sentence using “{}”.)", w.word)],
         ..item(ItemType::Open, format!("Write a sentence with “{}”.", w.word))
     }
+}
+
+/// The words for the gaps, plus up to three of the student's other words so the last gap isn't a giveaway, shuffled.
+fn bank(items: &[ItemInput], words: &[&str], pick: &mut dyn FnMut(usize) -> usize) -> Vec<String> {
+    let mut bank: Vec<String> = items
+        .iter()
+        .filter(|i| matches!(i.item_type, ItemType::GapFill))
+        .filter_map(|i| i.answers.first().cloned())
+        .collect();
+    if bank.is_empty() {
+        return bank;
+    }
+    let mut extra: Vec<&str> =
+        words.iter().copied().filter(|w| !bank.iter().any(|b| b.to_lowercase() == w.to_lowercase())).collect();
+    for _ in 0..3 {
+        if extra.is_empty() {
+            break;
+        }
+        bank.push(extra.swap_remove(pick(extra.len())).to_owned());
+    }
+    for i in (1..bank.len()).rev() {
+        bank.swap(i, pick(i + 1));
+    }
+    bank
 }
 
 fn first_letter(word: &str) -> Option<String> {

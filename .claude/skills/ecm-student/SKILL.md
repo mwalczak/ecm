@@ -43,7 +43,7 @@ quoting one or two real mistakes. Then suggest what to do now: anything due soon
 
 `GET /v1/assignments?student=me&status=open` lists them (soonest due first); `GET /v1/exercises/{exercise id}` gives
 the exercise with `items` (`multiple_choice` with `options`, `gap_fill`, `open`), and for readings a `passage` and
-`key_words`.
+`key_words`. If it has a `word_bank`, show those words before the gap-fills: the student picks from them.
 
 1. Say what the exercise is (title, description, the teacher's note) and how many questions it has.
 2. Ask the questions **one at a time**: the prompt, and for multiple choice the options with their letters. Wait for

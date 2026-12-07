@@ -113,6 +113,9 @@ Item rules:
   `meaning` in simple English: `[{"word": "reluctant", "meaning": "not wanting to do something"}]`. Write each word
   as it appears in the passage (`thrived`, `look forward to`), so the app can highlight it; students tap them to add
   them to their vocabulary list.
+- For gap-fills, `word_bank` (optional, up to 40) lists words shown above the questions; students drag or tap them
+  into the gaps instead of typing. Put in each gap's answer plus one or two extra words, so the last gap isn't a
+  giveaway: `"word_bank": ["had taken", "would be", "went"]`. Vocabulary quizzes get one automatically.
 
 ## 4. Assign
 

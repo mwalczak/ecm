@@ -1093,6 +1093,10 @@ async fn vocabulary_exercises(db: PgPool) {
         (Some("gap_fill"), Some("Complete the sentence: Parts of the day are ___."))
     );
     assert_eq!(gap["answers"], json!(["Solemn"]), "graded ignoring case");
+    // The gap's word is in the bank, with the others that fit no gap.
+    let mut bank: Vec<String> = serde_json::from_value(exercise["word_bank"].clone()).unwrap();
+    bank.sort();
+    assert_eq!(bank, ["Solemn", "reluctant", "thrive"]);
     let choice = item(&ids[1]);
     assert_eq!(choice["type"], "multiple_choice");
     assert_eq!(choice["options"].as_array().unwrap().len(), 3, "the word and her other two words");
