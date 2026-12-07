@@ -112,6 +112,7 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(attempts::submit))
         .routes(routes!(attempts::list))
         .routes(routes!(attempts::get, attempts::review))
+        .routes(routes!(attempts::retry))
         .routes(routes!(vocabulary::list, vocabulary::add))
         .routes(routes!(vocabulary::update, vocabulary::delete))
         .routes(routes!(vocabulary::review))

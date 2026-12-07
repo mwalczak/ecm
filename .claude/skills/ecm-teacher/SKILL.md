@@ -136,7 +136,8 @@ copy).
 `GET /v1/attempts?pending=true` lists attempts with open answers waiting for grading. Grade and comment with
 `PATCH /v1/attempts/{id} {"answers": [{"item_id": "q3", "correct": true, "feedback": "…"}], "feedback": "…"}`.
 You can also accept an answer the automatic grading marked wrong. Graded answers feed the student's progress and
-mistakes.
+mistakes. A written (open) answer you mark wrong can be rewritten by the student; the new version comes back to the
+review queue with the earlier ones in `earlier_tries`, until you accept it. Say in the feedback what to fix.
 
 ## Errors
 

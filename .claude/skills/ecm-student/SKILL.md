@@ -81,6 +81,11 @@ Teacher's feedback arrives later: `GET /v1/attempts?student=me` lists attempts, 
 `feedback` on the attempt and on each answer, and open answers graded. When the student asks, or at the start of a
 session, mention new feedback and go through it.
 
+A written answer the teacher marked wrong has `can_retry: true`: the student may rewrite it. Go through the
+teacher's feedback, let the student write a new answer themselves (don't write it for them), and send it exactly as
+written: `POST /v1/attempts/{id}/retries {"item_id": "q3", "answer": "…"}`. It goes back to the teacher, and can be
+rewritten again until the teacher accepts it. Earlier versions are in `earlier_tries`.
+
 ## 5. Vocabulary practice
 
 `GET /v1/students/me/vocabulary?due=true` lists the words due today. Practise them like flash cards:

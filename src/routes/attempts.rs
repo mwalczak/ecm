@@ -48,6 +48,21 @@ pub struct Answer {
     pub l1_note: Option<String>,
     /// The teacher's comment on this answer.
     pub feedback: Option<String>,
+    /// The student may rewrite this answer (`POST /v1/attempts/{id}/retries`): a written answer the teacher marked
+    /// wrong. The new answer goes back to the teacher; this repeats until the teacher accepts it.
+    pub can_retry: bool,
+    /// Earlier answers to this question in this attempt, oldest first, with the teacher's feedback on each.
+    #[schema(value_type = Vec<EarlierTry>)]
+    pub earlier_tries: Jsonb<Vec<EarlierTry>>,
+}
+
+/// An answer the student later rewrote.
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+pub struct EarlierTry {
+    pub given: String,
+    pub feedback: Option<String>,
+    /// When it was replaced.
+    pub at: DateTime<Utc>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -93,7 +108,8 @@ fn select(principal: &Principal) -> QueryBuilder<Postgres> {
 async fn with_answers(state: &AppState, rows: Vec<AttemptRow>) -> ApiResult<Vec<Attempt>> {
     let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
     let answers: Vec<Answer> = sqlx::query_as(
-        "SELECT attempt_id, item_id, type, skill, prompt, given, correct, expected, explanation, l1_note, feedback
+        "SELECT attempt_id, item_id, type, skill, prompt, given, correct, expected, explanation, l1_note, feedback,
+                (type = 'open' AND correct IS FALSE AND teacher_graded) AS can_retry, tries AS earlier_tries
          FROM attempt_answers WHERE attempt_id = ANY($1) ORDER BY attempt_id, position",
     )
     .bind(&ids)
@@ -365,13 +381,17 @@ pub async fn review(
         let current = attempt.answers.iter().find(|a| a.item_id == review.item_id).expect("checked above");
         let correct = review.correct.or(current.correct);
         let feedback = review.feedback.map_or_else(|| current.feedback.clone(), |f| non_blank(Some(f)));
-        sqlx::query("UPDATE attempt_answers SET correct = $3, feedback = $4 WHERE attempt_id = $1 AND item_id = $2")
-            .bind(id)
-            .bind(&review.item_id)
-            .bind(correct)
-            .bind(&feedback)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE attempt_answers SET correct = $3, feedback = $4, teacher_graded = teacher_graded OR $5
+             WHERE attempt_id = $1 AND item_id = $2",
+        )
+        .bind(id)
+        .bind(&review.item_id)
+        .bind(correct)
+        .bind(&feedback)
+        .bind(review.correct.is_some())
+        .execute(&mut *tx)
+        .await?;
         if correct != current.correct {
             changes
                 .insert(review.item_id, serde_json::json!({ "correct": { "from": current.correct, "to": correct } }));
@@ -396,6 +416,66 @@ pub async fn review(
             .record(&mut *tx, (&principal).into())
             .await?;
     }
+    tx.commit().await?;
+    Ok(Json(load(&state, &principal, id).await?))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct RetryAnswer {
+    #[schema(example = "q3")]
+    pub item_id: String,
+    /// The new answer.
+    pub answer: String,
+}
+
+/// Rewrite an answer.
+///
+/// A student rewrites a written answer their teacher marked wrong (`can_retry` on the answer). The earlier answer and
+/// its feedback are kept in `earlier_tries`; the new one waits for the teacher, so the attempt is back in the review
+/// queue. This can repeat until the teacher accepts the answer.
+#[utoipa::path(
+    post, operation_id = "retryAnswer", path = "/v1/attempts/{id}/retries", tag = "attempts",
+    params(("id" = Uuid, Path)), request_body = RetryAnswer,
+    responses((status = 200, body = Attempt), (status = 400, body = ErrorBody), (status = 403, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+pub async fn retry(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<Uuid>,
+    Json(body): Json<RetryAnswer>,
+) -> ApiResult<Json<Attempt>> {
+    if principal.is_teacher() {
+        return Err(ApiError::forbidden("students rewrite their answers; teachers review them"));
+    }
+    let attempt = load(&state, &principal, id).await?;
+    let answer = attempt
+        .answers
+        .iter()
+        .find(|a| a.item_id == body.item_id)
+        .ok_or_else(|| ApiError::bad_request(format!("the attempt has no answer to item {:?}", body.item_id)))?;
+    if !answer.can_retry {
+        return Err(ApiError::bad_request("only a written answer your teacher marked wrong can be rewritten"));
+    }
+    let given = non_blank(Some(body.answer)).ok_or_else(|| ApiError::bad_request("answer is required"))?;
+    let mut tx = state.db.begin().await?;
+    sqlx::query(
+        "UPDATE attempt_answers
+         SET tries = tries || jsonb_build_array(jsonb_build_object('given', given, 'feedback', feedback, 'at', now())),
+             given = $3, correct = NULL, feedback = NULL, teacher_graded = false
+         WHERE attempt_id = $1 AND item_id = $2",
+    )
+    .bind(id)
+    .bind(&body.item_id)
+    .bind(&given)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE attempts SET reviewed_at = NULL WHERE id = $1").bind(id).execute(&mut *tx).await?;
+    assignments::refresh_status(&mut tx, attempt.assignment_id).await?;
+    Event::new("attempt.answer_retried", "attempt", id)
+        .student(attempt.student.id)
+        .changes(serde_json::json!({ "item_id": body.item_id, "given": { "from": answer.given, "to": given } }))
+        .record(&mut *tx, (&principal).into())
+        .await?;
     tx.commit().await?;
     Ok(Json(load(&state, &principal, id).await?))
 }

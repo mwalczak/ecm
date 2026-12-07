@@ -1139,3 +1139,63 @@ async fn welcome_emails_off(db: PgPool) {
     let (_, info) = app.call(Method::GET, "/v1/info", None, None).await;
     assert_eq!(info["welcome_emails"], false);
 }
+
+#[sqlx::test]
+async fn students_rewrite_answers_until_accepted(db: PgPool) {
+    let app = TestApp::new(db);
+    let teacher = app.teacher().await;
+    app.categories(&teacher).await;
+    let (ola_id, ola) = app.student(&teacher, "ola@example.com", json!({})).await;
+    let (_, exercise) = app.post("/v1/exercises", &teacher, exercise_body(&[&ola_id])).await;
+    let id = exercise["id"].as_str().unwrap();
+    let answers = json!({ "answers": [
+        { "item_id": "q1", "answer": "a" },
+        { "item_id": "q2", "answer": "hadn't missed" },
+        { "item_id": "free", "answer": "If I would have studied, I am a doctor." }
+    ] });
+    let (_, attempt) = app.post(&format!("/v1/exercises/{id}/attempts"), &ola, answers).await;
+    let attempt_id = attempt["id"].as_str().unwrap();
+    let path = format!("/v1/attempts/{attempt_id}");
+    let retries = format!("{path}/retries");
+    let retry = |answer: &str| app.post(&retries, &ola, json!({ "item_id": "free", "answer": answer }));
+    let answer = |a: &Value, item: &str| {
+        a["answers"].as_array().unwrap().iter().find(|x| x["item_id"] == item).cloned().unwrap()
+    };
+
+    // Nothing to rewrite until the teacher marks it wrong; automatic grades can't be rewritten.
+    assert!(!answer(&attempt, "free")["can_retry"].as_bool().unwrap());
+    let (s, _) = retry("If I had studied, I would be a doctor.").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _) = app.post(&retries, &ola, json!({ "item_id": "q1", "answer": "b" })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let wrong = json!({ "answers": [{ "item_id": "free", "correct": false, "feedback": "No 'would' after if." }] });
+    let (_, reviewed) = app.patch(&path, &teacher, wrong.clone()).await;
+    assert!(answer(&reviewed, "free")["can_retry"].as_bool().unwrap());
+    let (s, _) = app.post(&retries, &teacher, json!({ "item_id": "free", "answer": "x" })).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "only the student rewrites");
+
+    // The rewrite waits for the teacher again, with the earlier answer and its feedback kept.
+    let (s, rewritten) = retry("If I had studied, I would be a doctor now.").await;
+    assert_eq!(s, StatusCode::OK, "{rewritten}");
+    let free = answer(&rewritten, "free");
+    assert_eq!((free["correct"].clone(), free["feedback"].clone()), (Value::Null, Value::Null));
+    assert_eq!(free["earlier_tries"][0]["given"], "If I would have studied, I am a doctor.");
+    assert_eq!(free["earlier_tries"][0]["feedback"], "No 'would' after if.");
+    assert_eq!(rewritten["score"]["pending"], 1);
+    let (_, queue) = app.get("/v1/attempts?pending=true", &teacher).await;
+    assert_eq!(queue["items"][0]["id"], attempt_id, "back in the review queue");
+    let (s, _) = retry("again").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "not while it waits");
+
+    // Wrong again, rewritten again, then accepted: no more rewrites.
+    app.patch(&path, &teacher, wrong).await;
+    let (_, second) = retry("Had I studied, I would be a doctor now.").await;
+    assert_eq!(answer(&second, "free")["earlier_tries"].as_array().unwrap().len(), 2);
+    let (_, accepted) =
+        app.patch(&path, &teacher, json!({ "answers": [{ "item_id": "free", "correct": true }] })).await;
+    let free = answer(&accepted, "free");
+    assert_eq!((free["correct"].as_bool(), free["can_retry"].as_bool()), (Some(true), Some(false)));
+    let (_, assignments) = app.get("/v1/assignments?student=me", &ola).await;
+    assert_eq!(assignments["items"][0]["status"], "completed");
+}
