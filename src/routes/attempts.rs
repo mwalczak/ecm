@@ -172,7 +172,7 @@ pub struct SubmitAttempt {
 
 /// Submit an attempt.
 ///
-/// The student answers an exercise assigned to them. Multiple-choice and gap-fill answers are graded at once and the
+/// The student answers an exercise assigned to them, or one from the library (it is then assigned to them). Multiple-choice and gap-fill answers are graded at once and the
 /// result shows the right answers, explanations and L1 notes; open answers wait for the teacher. Students can try
 /// again: every attempt is kept.
 #[utoipa::path(
@@ -190,13 +190,12 @@ pub async fn submit(
         return Err(ApiError::forbidden("students submit attempts; teachers review them"));
     }
     let exercise = exercises::load_row(&state, &principal, &id).await?;
-    let assignment_id: Uuid =
-        sqlx::query_scalar("SELECT id FROM assignments WHERE exercise_id = $1 AND student_id = $2")
-            .bind(exercise.id)
-            .bind(principal.id)
-            .fetch_optional(&state.db)
-            .await?
-            .ok_or_else(|| ApiError::forbidden("this exercise is not assigned to you"))?;
+    // An exercise from the library gets an assignment the first time, so it shows in the student's work and
+    // progress like the teacher's ones.
+    let mut assigned = state.db.begin().await?;
+    let assignment_id =
+        assignments::insert(&mut assigned, &principal, exercise.id, &[principal.id], None, None).await?.remove(0);
+    assigned.commit().await?;
     let mut given: HashMap<&str, &str> = HashMap::new();
     for a in &body.answers {
         if !exercise.items.0.iter().any(|i| i.id == a.item_id) {

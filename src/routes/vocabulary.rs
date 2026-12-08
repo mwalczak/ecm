@@ -386,6 +386,7 @@ pub async fn create_exercise(
         media_url: None,
         key_words: Vec::new(),
         word_bank,
+        shared: Some(false),
         l1: None,
         items,
         rationale: Some(format!(

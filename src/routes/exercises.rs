@@ -45,7 +45,11 @@ pub struct Exercise {
     pub items: Vec<Item>,
     /// True when answers, explanations and L1 notes are left out: for students, until they submit an attempt.
     pub answers_hidden: bool,
-    /// Why the exercise was made, e.g. which mistakes it targets.
+    /// In the library: every student can see and do it. Students' own exercises and vocabulary quizzes are private.
+    pub shared: bool,
+    /// For students: it is assigned to them or they made it (otherwise they found it in the library).
+    pub mine: bool,
+    /// Why the exercise was made, e.g. which mistakes it targets. Only for teachers and the author.
     pub rationale: Option<String>,
     pub author: Option<UserRef>,
     pub created_at: DateTime<Utc>,
@@ -72,6 +76,8 @@ pub struct ExerciseRow {
     pub author_name: Option<String>,
     /// Whether the caller may see the answers.
     pub revealed: bool,
+    pub shared: bool,
+    pub mine: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -97,6 +103,8 @@ impl ExerciseRow {
             l1: self.l1,
             items,
             answers_hidden: !self.revealed,
+            shared: self.shared,
+            mine: self.mine,
             rationale: self.rationale,
             author: UserRef::from_parts(self.author_id, self.author_name),
             created_at: self.created_at,
@@ -105,19 +113,28 @@ impl ExerciseRow {
     }
 }
 
-/// Exercises the caller can see: teachers all of them; students the ones they made or were assigned. Answers are
-/// revealed to teachers, to the author, and to students who have submitted an attempt.
+/// Exercises the caller can see: teachers all of them; students the shared ones, the ones they made and the ones
+/// assigned to them. Answers are revealed to teachers, to the author, and to students who have submitted an attempt.
 fn select(principal: &Principal) -> QueryBuilder<Postgres> {
     let mut qb = QueryBuilder::new(
         "SELECT e.id, e.slug, e.category_id, e.level, e.level_max, e.title, e.description, e.passage, e.media_url,
-                e.key_words, e.word_bank, e.l1, e.items, e.rationale, e.author_id, u.name AS author_name, e.created_at, e.updated_at, (",
+                e.key_words, e.word_bank, e.l1, e.items, e.author_id, u.name AS author_name, e.created_at, e.updated_at,
+                e.shared, CASE WHEN ",
     );
+    qb.push_bind(principal.is_teacher())
+        .push(" OR coalesce(e.author_id = ")
+        .push_bind(principal.id)
+        .push(", false) THEN e.rationale END AS rationale, (coalesce(e.author_id = ")
+        .push_bind(principal.id)
+        .push(", false) OR EXISTS (SELECT 1 FROM assignments a WHERE a.exercise_id = e.id AND a.student_id = ")
+        .push_bind(principal.id)
+        .push(")) AS mine, (");
     qb.push_bind(principal.is_teacher())
         .push(" OR coalesce(e.author_id = ")
         .push_bind(principal.id)
         .push(", false) OR EXISTS (SELECT 1 FROM attempts t WHERE t.exercise_id = e.id AND t.student_id = ")
         .push_bind(principal.id)
-        .push(")) AS revealed FROM exercises e LEFT JOIN users u ON u.id = e.author_id WHERE (")
+        .push(")) AS revealed FROM exercises e LEFT JOIN users u ON u.id = e.author_id WHERE (e.shared OR ")
         .push_bind(principal.is_teacher())
         .push(" OR coalesce(e.author_id = ")
         .push_bind(principal.id)
@@ -148,6 +165,10 @@ pub struct ListExercises {
     pub author: Option<String>,
     /// Exercises assigned to this student (teachers).
     pub student: Option<Uuid>,
+    /// `true`: only the caller's own and assigned ones; `false`: only the library ones that aren't.
+    pub mine: Option<bool>,
+    /// Only shared (library) exercises, or only private ones.
+    pub shared: Option<bool>,
     /// Part of the title.
     pub q: Option<String>,
     /// 1 to 200, default 50.
@@ -157,7 +178,8 @@ pub struct ListExercises {
 
 /// List exercises.
 ///
-/// Newest first. Teachers see all exercises; students the ones they made and the ones assigned to them.
+/// Newest first. Teachers see all exercises; students the library (shared exercises), the ones they made and the
+/// ones assigned to them.
 #[utoipa::path(
     get, operation_id = "listExercises", path = "/v1/exercises", tag = "exercises", params(ListExercises),
     responses((status = 200, body = Page<Exercise>), (status = 404, body = ErrorBody))
@@ -187,6 +209,17 @@ pub async fn list(
         qb.push(" AND EXISTS (SELECT 1 FROM assignments s WHERE s.exercise_id = e.id AND s.student_id = ")
             .push_bind(student)
             .push(")");
+    }
+    if let Some(mine) = query.mine {
+        qb.push(" AND (coalesce(e.author_id = ")
+            .push_bind(principal.id)
+            .push(", false) OR EXISTS (SELECT 1 FROM assignments m WHERE m.exercise_id = e.id AND m.student_id = ")
+            .push_bind(principal.id)
+            .push(")) = ")
+            .push_bind(mine);
+    }
+    if let Some(shared) = query.shared {
+        qb.push(" AND e.shared = ").push_bind(shared);
     }
     if let Some(q) = non_blank(query.q) {
         let pattern = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
@@ -236,6 +269,9 @@ pub struct CreateExercise {
     pub due_on: Option<NaiveDate>,
     /// For the assignments made with `assign_to`, e.g. "before Thursday's lesson".
     pub note: Option<String>,
+    /// Teachers: put it in the library, where every student can find and do it (default `true`). Students'
+    /// exercises are always private.
+    pub shared: Option<bool>,
 }
 
 /// The validated fields of an exercise.
@@ -369,7 +405,8 @@ impl Fields {
 /// Create an exercise.
 ///
 /// Teachers create exercises for anyone and can assign them at once with `assign_to`. Students (or their agents)
-/// create exercises for themselves: those are assigned to them and visible only to them and the teacher.
+/// create exercises for themselves: those are assigned to them and visible only to them and the teacher. Teachers'
+/// exercises go to the library for every student unless `shared` is `false`.
 #[utoipa::path(
     post, operation_id = "createExercise", path = "/v1/exercises", tag = "exercises", request_body = CreateExercise,
     responses((status = 201, body = Exercise), (status = 400, body = ErrorBody), (status = 403, body = ErrorBody), (status = 409, body = ErrorBody, description = "Slug taken"))
@@ -411,6 +448,9 @@ pub async fn insert_exercise(state: &AppState, principal: &Principal, body: Crea
     let id = Uuid::now_v7();
     let mut tx = state.db.begin().await?;
     fields.save(&mut tx, id, Some(principal.id), principal).await?;
+    if !principal.is_teacher() || body.shared == Some(false) {
+        sqlx::query("UPDATE exercises SET shared = false WHERE id = $1").bind(id).execute(&mut *tx).await?;
+    }
     let from_groups = super::groups::active_members(&mut tx, &body.assign_to_groups).await?;
     let students = super::groups::merge(students, from_groups);
     assignments::insert(&mut tx, principal, id, &students, body.due_on, non_blank(body.note)).await?;
@@ -457,6 +497,8 @@ pub struct UpdateExercise {
     pub key_words: Option<Vec<KeyWord>>,
     /// Replaces the word bank; `[]` removes it.
     pub word_bank: Option<Vec<String>>,
+    /// Teachers: put it in the library for every student, or take it out.
+    pub shared: Option<bool>,
     pub l1: Option<String>,
     /// Replaces all items. Past attempts keep a copy of the items they answered.
     pub items: Option<Vec<ItemInput>>,
@@ -523,9 +565,19 @@ pub async fn update(
         rationale: text(body.rationale, &current.rationale),
     };
     fields.check()?;
+    if body.shared.is_some() && !principal.is_teacher() {
+        return Err(ApiError::forbidden("only teachers put exercises in the library"));
+    }
+    let shared = body.shared.unwrap_or(current.shared);
     let mut tx = state.db.begin().await?;
     update_fields(&mut tx, current.id, &fields).await?;
+    sqlx::query("UPDATE exercises SET shared = $2 WHERE id = $1")
+        .bind(current.id)
+        .bind(shared)
+        .execute(&mut *tx)
+        .await?;
     let diff = Diff::default()
+        .field("shared", &current.shared, &shared)
         .field("category_id", &current.category_id, &fields.category_id)
         .field("slug", &current.slug, &fields.slug)
         .field("level", &current.level, &fields.level)

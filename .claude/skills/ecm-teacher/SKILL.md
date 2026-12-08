@@ -119,6 +119,10 @@ Item rules:
 
 ## 4. Assign
 
+Exercises are in the library by default: every student can find and do them, and doing one adds it to their work.
+Students never see the `rationale`. Send `"shared": false` for an exercise only for the students you assign it to
+(e.g. one built from a student's own sentences); `PATCH` with `shared` changes it later.
+
 `assign_to` assigns at once (`assign_to_groups` for whole groups, see `GET /v1/groups`); or later
 `POST /v1/exercises/{id}/assignments {"student_ids": […], "group_ids": […]}`, with optional `due_on` and `note`. A
 group reaches only its members who aren't paused (on holiday) right now. Leave `due_on` out for practice without a

@@ -104,7 +104,11 @@ The student can add words (`POST /v1/students/me/vocabulary`), fix one (`PATCH /
 
 ## Extra practice
 
-The teacher assigns the main work. Only if the student asks for more, and their assignments are done, you may make
+The teacher's library has many ready exercises: `GET /v1/exercises?level=<their level>&mine=false` lists the ones
+they haven't done or been given (filter with `category` or `q`). Offer two or three that fit their weak skills, and
+do one with them as in section 2; submitting adds it to their work, so the teacher sees it.
+
+The teacher assigns the main work. Only if the student asks for more, nothing in the library fits, and their assignments are done, you may make
 one short exercise for their weakest skill: follow the exercise format in the teacher guide
 (`<ECM_URL>/skills/ecm-teacher/SKILL.md`, section 3), reuse their skill names, and say in `rationale` why you made it.
 It is assigned to them automatically and the teacher sees it. At most one a day. You will see its answers, so be

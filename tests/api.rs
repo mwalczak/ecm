@@ -361,8 +361,12 @@ async fn exercise_attempt_review_and_history(db: PgPool) {
     let (ola_id, ola) = app.student(&teacher, "ola@example.com", json!({ "level": "C1" })).await;
     let (_, piotr) = app.student(&teacher, "piotr@example.com", json!({})).await;
 
-    let (s, exercise) = app.post("/v1/exercises", &teacher, exercise_body(&[&ola_id])).await;
+    // Private: only for Ola (a library exercise is for everyone, see `library`).
+    let mut body = exercise_body(&[&ola_id]);
+    body["shared"] = false.into();
+    let (s, exercise) = app.post("/v1/exercises", &teacher, body).await;
     assert_eq!(s, StatusCode::CREATED, "{exercise}");
+    assert_eq!(exercise["shared"], false);
     assert_eq!(exercise["category"]["path"], "Grammar › Conditionals");
     assert_eq!(exercise["l1"], "pl");
     assert_eq!(exercise["items"][0]["id"], "q1");
@@ -992,6 +996,7 @@ async fn key_words_and_vocabulary(db: PgPool) {
 
     // A reading with key words: trimmed, repeats dropped; students see them before answering.
     let mut body = exercise_body(&[&ola_id]);
+    body["shared"] = false.into();
     body["passage"] = "She was reluctant to leave.".into();
     body["key_words"] = json!([
         { "word": " reluctant ", "meaning": "not wanting to do something" },
@@ -1202,4 +1207,66 @@ async fn students_rewrite_answers_until_accepted(db: PgPool) {
     assert_eq!((free["correct"].as_bool(), free["can_retry"].as_bool()), (Some(true), Some(false)));
     let (_, assignments) = app.get("/v1/assignments?student=me", &ola).await;
     assert_eq!(assignments["items"][0]["status"], "completed");
+}
+
+#[sqlx::test]
+async fn library(db: PgPool) {
+    let app = TestApp::new(db);
+    let teacher = app.teacher().await;
+    app.categories(&teacher).await;
+    let (ola_id, ola) = app.student(&teacher, "ola@example.com", json!({ "level": "C1" })).await;
+    let (_, piotr) = app.student(&teacher, "piotr@example.com", json!({})).await;
+
+    // A teacher's exercise is in the library by default; a student's own one is private.
+    let mut body = exercise_body(&[&ola_id]);
+    body["rationale"] = "Ola keeps putting would in the if-clause".into();
+    let (_, shared) = app.post("/v1/exercises", &teacher, body).await;
+    assert_eq!(shared["shared"], true);
+    let shared_id = shared["id"].as_str().unwrap();
+    let mut own = exercise_body(&[]);
+    own["slug"] = Value::Null;
+    own["shared"] = true.into();
+    let (s, own) = app.post("/v1/exercises", &ola, own).await;
+    assert_eq!(s, StatusCode::CREATED, "{own}");
+    assert_eq!(own["shared"], false, "students' exercises stay private");
+    let own_id = own["id"].as_str().unwrap();
+    let (s, _) = app.patch(&format!("/v1/exercises/{own_id}"), &ola, json!({ "shared": true })).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // Piotr, a new student, finds it in the library, without the answers or the teacher's reason for it.
+    let (_, list) = app.get("/v1/exercises", &piotr).await;
+    let ids: Vec<&str> = list["items"].as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, [shared_id]);
+    assert_eq!(
+        (list["items"][0]["mine"].as_bool(), list["items"][0]["answers_hidden"].as_bool()),
+        (Some(false), Some(true))
+    );
+    assert!(list["items"][0]["rationale"].is_null());
+    let (_, mine) = app.get("/v1/exercises?mine=true", &piotr).await;
+    assert_eq!(mine["items"], json!([]));
+    let (s, _) = app.get(&format!("/v1/exercises/{own_id}"), &piotr).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, ola_mine) = app.get("/v1/exercises?mine=true", &ola).await;
+    assert_eq!(ola_mine["items"].as_array().unwrap().len(), 2);
+
+    // Doing it assigns it to him, so it shows with his work and his teacher sees it.
+    let (s, attempt) = app
+        .post(
+            &format!("/v1/exercises/{shared_id}/attempts"),
+            &piotr,
+            json!({ "answers": [{ "item_id": "q1", "answer": "b" }] }),
+        )
+        .await;
+    assert_eq!(s, StatusCode::CREATED, "{attempt}");
+    let (_, assignments) = app.get("/v1/assignments?student=me", &piotr).await;
+    assert_eq!(assignments["items"][0]["exercise"]["id"], shared_id);
+    assert_eq!(assignments["items"][0]["assigned_by"]["id"], assignments["items"][0]["student"]["id"]);
+    let (_, seen) = app.get(&format!("/v1/exercises/{shared_id}"), &piotr).await;
+    assert_eq!((seen["mine"].as_bool(), seen["answers_hidden"].as_bool()), (Some(true), Some(false)));
+
+    // The teacher can take it out of the library; Piotr keeps it, since he did it.
+    let (_, changed) = app.patch(&format!("/v1/exercises/{shared_id}"), &teacher, json!({ "shared": false })).await;
+    assert_eq!(changed["shared"], false);
+    let (s, _) = app.get(&format!("/v1/exercises/{shared_id}"), &piotr).await;
+    assert_eq!(s, StatusCode::OK);
 }
