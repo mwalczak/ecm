@@ -9,6 +9,7 @@ pub mod mail;
 pub mod models;
 pub mod ratelimit;
 pub mod routes;
+pub mod sealed;
 
 use std::sync::Arc;
 
@@ -34,6 +35,8 @@ pub struct AppState {
     pub welcome_emails: bool,
     /// Teachers by configuration (`TEACHER_EMAILS`); the app can't make them students.
     pub teacher_emails: Vec<String>,
+    /// Encrypts agent keys so people can see theirs again (`KEY_SECRET`).
+    pub sealer: sealed::Sealer,
 }
 
 /// Makes the configured e-mails teachers, creating their users if needed. A teacher who never had a key gets one by

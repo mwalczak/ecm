@@ -18,6 +18,9 @@ pub struct Config {
     pub open_registration: bool,
     /// Whether new students (added by a teacher) and new teachers get a welcome e-mail with a key. Default `true`.
     pub welcome_emails: bool,
+    /// 64 hex characters for encrypting agent keys. Without it a random one is used, and agent keys made before a
+    /// restart can't be shown again (people reset them).
+    pub key_secret: Option<String>,
 }
 
 impl Config {
@@ -38,6 +41,7 @@ impl Config {
             google_client_id: var("GOOGLE_CLIENT_ID"),
             open_registration: flag("OPEN_REGISTRATION", true)?,
             welcome_emails: flag("WELCOME_EMAILS", true)?,
+            key_secret: var("KEY_SECRET"),
             mail_from: var("MAIL_FROM")
                 .or_else(|| var("SMTP_USERNAME").map(|u| format!("ECM <{u}>")))
                 .unwrap_or_else(|| "ECM <ecm@localhost>".to_owned()),

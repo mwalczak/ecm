@@ -52,6 +52,13 @@ async fn serve() -> Result<()> {
         open_registration: config.open_registration,
         welcome_emails: config.welcome_emails,
         teacher_emails: config.teacher_emails.clone(),
+        sealer: match &config.key_secret {
+            Some(secret) => ecm::sealed::Sealer::from_hex(secret)?,
+            None => {
+                tracing::warn!("KEY_SECRET is not set; agent keys can be shown only until the next restart");
+                ecm::sealed::Sealer::new(rand::random())
+            }
+        },
     };
     if state.google.is_none() {
         tracing::info!("GOOGLE_CLIENT_ID is not set; sign-in with Google is off");

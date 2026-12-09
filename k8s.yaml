@@ -93,6 +93,9 @@ spec:
             # Empty: ECM <SMTP_USERNAME>.
             - name: MAIL_FROM
               valueFrom: { secretKeyRef: { name: ecm, key: MAIL_FROM } }
+            # Encrypts agent keys so people can see theirs again; made once on the server by the deploy.
+            - name: KEY_SECRET
+              valueFrom: { secretKeyRef: { name: ecm-keys, key: KEY_SECRET } }
             # Sign-in with Google (not secret). Empty GOOGLE_CLIENT_ID turns it off.
             - { name: GOOGLE_CLIENT_ID, value: "GOOGLE_CLIENT_ID_PLACEHOLDER" }
             - { name: OPEN_REGISTRATION, value: "OPEN_REGISTRATION_PLACEHOLDER" }

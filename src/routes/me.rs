@@ -130,6 +130,93 @@ pub async fn create_key(
     Ok((StatusCode::CREATED, Json(key)))
 }
 
+#[derive(Serialize, ToSchema)]
+pub struct AgentKey {
+    /// The key to give AI agents. `null` if it can't be shown any more (the server's secret changed): reset it.
+    pub key: Option<String>,
+    #[serde(flatten)]
+    pub info: ApiKey,
+}
+
+/// Get my agent key.
+///
+/// Each person has one key for their AI agents, which the app can show again (it is stored encrypted). Made the
+/// first time it is asked for.
+#[utoipa::path(get, operation_id = "getMyAgentKey", path = "/v1/me/agent-key", tag = "me", responses((status = 200, body = AgentKey)))]
+pub async fn agent_key(State(state): State<AppState>, principal: Principal) -> ApiResult<Json<AgentKey>> {
+    let mut tx = state.db.begin().await?;
+    // One at a time per person, so two first requests don't make two keys.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1::text))").bind(principal.id).execute(&mut *tx).await?;
+    let current: Option<(ApiKey, Vec<u8>)> = sqlx::query_as::<_, AgentKeyRow>(
+        "SELECT id, name, prefix, created_at, last_used_at, revoked_at, expires_at, sealed FROM api_keys
+         WHERE user_id = $1 AND sealed IS NOT NULL AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(principal.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .map(|r| r.split());
+    let key = match current {
+        Some((info, sealed)) => AgentKey { key: state.sealer.open(&sealed), info },
+        None => new_agent_key(&state, &mut tx, &principal).await?,
+    };
+    tx.commit().await?;
+    Ok(Json(key))
+}
+
+#[derive(sqlx::FromRow)]
+struct AgentKeyRow {
+    #[sqlx(flatten)]
+    info: ApiKey,
+    sealed: Vec<u8>,
+}
+
+impl AgentKeyRow {
+    fn split(self) -> (ApiKey, Vec<u8>) {
+        (self.info, self.sealed)
+    }
+}
+
+async fn new_agent_key(state: &AppState, db: &mut sqlx::PgConnection, principal: &Principal) -> ApiResult<AgentKey> {
+    let new = auth::create_key(db, principal.id, Some("agent key"), principal.into()).await?;
+    sqlx::query("UPDATE api_keys SET sealed = $2 WHERE id = $1")
+        .bind(new.info.id)
+        .bind(state.sealer.seal(&new.key))
+        .execute(&mut *db)
+        .await?;
+    Ok(AgentKey { key: Some(new.key), info: new.info })
+}
+
+/// Reset my agent key.
+///
+/// Revokes every key of the caller that doesn't expire (the agent key, the one from the welcome e-mail, any made
+/// with `POST /v1/me/keys`) and makes a new agent key. Web sign-ins keep working. Use it when the key may have leaked
+/// or to cut off an agent.
+#[utoipa::path(post, operation_id = "resetMyAgentKey", path = "/v1/me/agent-key", tag = "me", responses((status = 201, body = AgentKey)))]
+pub async fn reset_agent_key(
+    State(state): State<AppState>,
+    principal: Principal,
+) -> ApiResult<(StatusCode, Json<AgentKey>)> {
+    let mut tx = state.db.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1::text))").bind(principal.id).execute(&mut *tx).await?;
+    let revoked: Vec<(Uuid, String)> = sqlx::query_as(
+        "UPDATE api_keys SET revoked_at = now()
+         WHERE user_id = $1 AND revoked_at IS NULL AND expires_at IS NULL
+         RETURNING id, prefix",
+    )
+    .bind(principal.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (id, prefix) in revoked {
+        Event::new("key.revoked", "key", id)
+            .changes(serde_json::json!({ "prefix": prefix, "user_id": principal.id, "reason": "agent key reset" }))
+            .record(&mut *tx, (&principal).into())
+            .await?;
+    }
+    let key = new_agent_key(&state, &mut tx, &principal).await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(key)))
+}
+
 /// Revoke a key.
 ///
 /// Users can revoke their own keys; teachers any key.

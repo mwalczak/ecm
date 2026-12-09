@@ -86,6 +86,7 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(auth::google))
         .routes(routes!(me::me, me::update_me))
         .routes(routes!(me::list_keys, me::create_key))
+        .routes(routes!(me::agent_key, me::reset_agent_key))
         .routes(routes!(me::revoke_key))
         .routes(routes!(students::list, students::create))
         .routes(routes!(students::get, students::update, students::delete))

@@ -44,6 +44,7 @@ impl TestApp {
             open_registration,
             welcome_emails: true,
             teacher_emails: vec!["boss@example.com".to_owned()],
+            sealer: ecm::sealed::Sealer::new([1; 32]),
         };
         Self { router: ecm::app(state.clone()), state, mails }
     }
@@ -305,6 +306,36 @@ async fn teacher_adds_students_who_see_only_themselves(db: PgPool) {
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (s, _) = app.get("/v1/me", agent).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // One agent key: resetting revokes every key that doesn't expire (here the one Ola was given) for a new one.
+    let (_, other) = app.post("/v1/me/keys", &ola, json!({ "name": "old agent" })).await;
+    let other = other["key"].as_str().unwrap().to_owned();
+    // The agent key is made the first time and shown again each time; resetting replaces it.
+    let (s, first) = app.get("/v1/me/agent-key", &other).await;
+    assert_eq!(s, StatusCode::OK, "{first}");
+    assert_eq!(first["name"], "agent key");
+    let first_key = first["key"].as_str().unwrap().to_owned();
+    let (_, again) = app.get("/v1/me/agent-key", &first_key).await;
+    assert_eq!((again["id"].clone(), again["key"].as_str()), (first["id"].clone(), Some(first_key.as_str())));
+    let (s, reset) = app.post("/v1/me/agent-key", &other, json!({})).await;
+    assert_eq!(s, StatusCode::CREATED, "{reset}");
+    assert_eq!(reset["name"], "agent key");
+    let fresh = reset["key"].as_str().unwrap();
+    let (_, shown) = app.get("/v1/me/agent-key", fresh).await;
+    assert_eq!(shown["key"].as_str(), Some(fresh));
+    for old in [ola.as_str(), other.as_str(), first_key.as_str()] {
+        let (s, _) = app.get("/v1/me", old).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+    }
+    let (_, keys) = app.get("/v1/me/keys", fresh).await;
+    let active: Vec<&str> = keys
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|k| k["revoked_at"].is_null())
+        .map(|k| k["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(active, ["agent key"]);
 
     let (s, _) = app.delete(&format!("/v1/students/{piotr_id}"), &teacher).await;
     assert_eq!(s, StatusCode::NO_CONTENT);

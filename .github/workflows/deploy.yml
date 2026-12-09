@@ -120,6 +120,13 @@ jobs:
       - name: Deploy to k3s
         if: steps.newest.outputs.deploy == 'true'
         run: |
+          # KEY_SECRET encrypts agent keys. It is made once on the server and never leaves it (not in GitHub, not
+          # re-rendered here), so deploys keep it; deleting the ecm-keys secret means everyone resets their agent key.
           ssh debian@${{ secrets.VPS_HOST }} \
-            'KUBECONFIG=$HOME/.kube/config kubectl apply -f - && KUBECONFIG=$HOME/.kube/config kubectl -n ecm rollout status deployment/api --timeout=180s' \
+            'export KUBECONFIG=$HOME/.kube/config
+             kubectl get namespace ecm >/dev/null 2>&1 || kubectl create namespace ecm
+             kubectl -n ecm get secret ecm-keys >/dev/null 2>&1 ||
+               kubectl -n ecm create secret generic ecm-keys \
+                 --from-literal=KEY_SECRET="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d " \n")"
+             kubectl apply -f - && kubectl -n ecm rollout status deployment/api --timeout=180s' \
             < rendered.yaml
