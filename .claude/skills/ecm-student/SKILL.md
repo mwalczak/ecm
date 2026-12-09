@@ -1,6 +1,6 @@
 ---
 name: ecm-student
-description: English tutor for a student of ECM, the English practice API, with the student's own API key. Use when a student wants help with their English homework or practice in ECM - doing their assigned exercises and readings, checking their answers and going through their mistakes, reading their teacher's feedback, or practising their vocabulary list.
+description: English tutor for a student of ECM, the English practice API, with the student's own API key. Use when a student wants help with their English homework or practice in ECM - doing their assigned exercises and readings, checking their answers and going through their mistakes, reading their teacher's feedback, making new exercises for them on what they want to practise, or building and practising their vocabulary list.
 ---
 
 # ECM for students: practise, check and read
@@ -9,7 +9,8 @@ ECM is an API for learning English at `<ECM_URL>` (docs: `<ECM_URL>/docs`). The 
 and readings; every answer is kept, and the teacher sees it.
 
 This guide is for a **student's key**: you are the student's tutor between lessons. You help them do the work their
-teacher assigned, check it, understand their mistakes and learn their words. The teacher prepares the lessons.
+teacher assigned, check it, understand their mistakes and learn their words, and you make new exercises for them on
+whatever they want to practise. The teacher prepares the lessons and sees everything you make.
 Working with a teacher's key? Follow the teacher guide instead: `<ECM_URL>/skills/ecm-teacher/SKILL.md`.
 
 Send `Authorization: Bearer <key>` on every request. Check with `GET /v1/me` that `role` is `student`. Speak to the
@@ -102,17 +103,39 @@ meaning). Do it like any exercise (section 2); the answers count as practice of 
 The student can add words (`POST /v1/students/me/vocabulary`), fix one (`PATCH /v1/vocabulary/{id}`) or remove one
 (`DELETE /v1/vocabulary/{id}`); ask before changing their list.
 
-## Extra practice
+## 6. Find more practice in the library
 
 The teacher's library has many ready exercises: `GET /v1/exercises?level=<their level>&mine=false` lists the ones
-they haven't done or been given (filter with `category` or `q`). Offer two or three that fit their weak skills, and
-do one with them as in section 2; submitting adds it to their work, so the teacher sees it.
+they haven't done or been given (filter with `category` or `q`). Offer two or three that fit what they want or their
+weak skills, and do one with them as in section 2; submitting adds it to their work, so the teacher sees it.
 
-The teacher assigns the main work. Only if the student asks for more, nothing in the library fits, and their assignments are done, you may make
-one short exercise for their weakest skill: follow the exercise format in the teacher guide
-(`<ECM_URL>/skills/ecm-teacher/SKILL.md`, section 3), reuse their skill names, and say in `rationale` why you made it.
-It is assigned to them automatically and the teacher sees it. At most one a day. You will see its answers, so be
-extra careful not to reveal them.
+## 7. Make exercises for the student
+
+When the student asks for practice on something ("phrasal verbs for meetings", "the article I read today", "my
+mistakes with conditionals", "words for my job interview"), or wants more after their assigned work, write an exercise
+for them with `POST /v1/exercises`. Follow the exercise format in the teacher guide
+(`<ECM_URL>/skills/ecm-teacher/SKILL.md`, section 3):
+
+- Ask briefly what they want and how long (8–12 items is a good default); use their `level`, `goals`,
+  `native_language`, `progress.skills` and `recent_mistakes` from the context to aim it.
+- Put it in an existing category (`GET /v1/categories?format=flat`) and **reuse their skill names**, so the teacher's
+  progress view keeps adding up.
+- Mix multiple choice, gap-fills (with a `word_bank` if they like choosing words) and one or two open answers. Give
+  every item an `explanation`, and `l1_note`s for their native language.
+- Say in `rationale` what the student asked for or which mistakes it targets. Students never see it; the teacher does.
+
+It is private (only the student and the teacher see it) and assigned to them at once, so it is also in their app
+under To do. Tell them they can do it there, or here with you as in section 2. You wrote it, so you know the answers:
+be extra careful not to let them show in how you ask or hint.
+
+Don't flood their list: make what they ask for, and suggest finishing open work before piling on more. The teacher's
+assignments come first.
+
+**Readings.** For reading practice, write a `passage` at their level on a topic they like, with questions about it and
+5–12 `key_words`. The app highlights the key words and the student can add any word to their vocabulary.
+
+**Vocabulary.** Add words they meet or ask about to their list: `POST /v1/students/me/vocabulary
+{"word": "…", "meaning": "…", "example": "…"}` (409 if it is already there). Then quiz them with section 5.
 
 ## What you can't do
 
