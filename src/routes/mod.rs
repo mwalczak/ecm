@@ -4,6 +4,7 @@ mod auth;
 mod categories;
 mod events;
 mod exercises;
+mod flashcards;
 mod groups;
 mod info;
 mod learning;
@@ -62,6 +63,7 @@ Agents: with a teacher's key read `/skills/ecm-teacher/SKILL.md`, with a student
         (name = "exercises", description = "Sets of questions in a category, at a level. Students see their own and the ones assigned to them, without answers until they submit"),
         (name = "assignments", description = "Exercises given to students"),
         (name = "vocabulary", description = "Each student's list of words to remember, practised with spaced repetition"),
+        (name = "flashcards", description = "Flash cards shared by everyone, by topic and level, and the trainings each person puts together from them. Teachers add the cards"),
         (name = "attempts", description = "Students' answers, graded automatically or by the teacher"),
         (name = "events", description = "The action log: who did what, when, and what changed. Teachers only"),
     )
@@ -118,6 +120,13 @@ fn api_router() -> OpenApiRouter<AppState> {
         .routes(routes!(vocabulary::update, vocabulary::delete))
         .routes(routes!(vocabulary::review))
         .routes(routes!(vocabulary::create_exercise))
+        .routes(routes!(flashcards::list, flashcards::add))
+        .routes(routes!(flashcards::topics))
+        .routes(routes!(flashcards::draw))
+        .routes(routes!(flashcards::trainings, flashcards::save_training))
+        .routes(routes!(flashcards::delete_training))
+        .routes(routes!(flashcards::update, flashcards::delete))
+        .routes(routes!(flashcards::review))
         .routes(routes!(events::list))
 }
 

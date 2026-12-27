@@ -288,7 +288,7 @@ pub struct Review {
 }
 
 /// The stage and next review date after a review.
-fn schedule(stage: i16, remembered: bool, today: NaiveDate) -> (i16, NaiveDate) {
+pub(super) fn schedule(stage: i16, remembered: bool, today: NaiveDate) -> (i16, NaiveDate) {
     if !remembered {
         return (0, today + Days::new(1));
     }

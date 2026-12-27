@@ -103,6 +103,12 @@ meaning). Do it like any exercise (section 2); the answers count as practice of 
 The student can add words (`POST /v1/students/me/vocabulary`), fix one (`PATCH /v1/vocabulary/{id}`) or remove one
 (`DELETE /v1/vocabulary/{id}`); ask before changing their list.
 
+**Flash cards on a topic.** Besides their own list there are cards shared by everyone: `GET /v1/flashcards/topics` lists
+topics and levels with how many are `new`, `due` and `hard` for the student. Draw some with
+`POST /v1/flashcards/draw {"topics": ["Travel"], "levels": ["B1"], "cards": "new", "count": 10}` (`cards`: `all`,
+`new`, `due` or `hard`), practise them the same way, and record each with
+`POST /v1/flashcards/{id}/reviews {"remembered": true}`.
+
 ## 6. Find more practice in the library
 
 The teacher's library has many ready exercises: `GET /v1/exercises?level=<their level>&mine=false` lists the ones

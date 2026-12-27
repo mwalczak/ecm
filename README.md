@@ -58,6 +58,8 @@ Rust · Axum · SQLx · Postgres 17 · a small distroless image. Same foundation
 | `GET/POST /v1/exercises` · `GET/PATCH/DELETE /v1/exercises/{id}` | Exercises (`{id}` or slug) |
 | `POST /v1/exercises/{id}/assignments` · `GET /v1/assignments` · `GET/PATCH/DELETE /v1/assignments/{id}` | Assignments |
 | `POST /v1/exercises/{id}/attempts` · `GET /v1/attempts` · `GET/PATCH /v1/attempts/{id}` | Attempts and review |
+| `GET/POST /v1/flashcards` · `PATCH/DELETE /v1/flashcards/{id}` · `GET /v1/flashcards/topics` | Flash cards shared by everyone, by topic and level. Teachers add up to 1000 at a time; sending a card again (same topic and front) updates it |
+| `POST /v1/flashcards/draw` · `POST /v1/flashcards/{id}/reviews` · `GET/POST /v1/flashcards/trainings` · `DELETE /v1/flashcards/trainings/{id}` | Training: draw cards by topic, level and how well you know them; record each answer; save your own trainings |
 | `GET /v1/events` | The action log (teachers) |
 
 Lists are paged with `limit` and `offset` and return `{items, next_offset}`. Errors are always

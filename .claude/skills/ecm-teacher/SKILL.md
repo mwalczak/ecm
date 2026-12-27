@@ -135,6 +135,13 @@ there). The student practises them as flash cards in the web app or with their o
 `POST /v1/students/{id}/vocabulary/exercises {"count": 10, "due_on": "…"}` makes and assigns an exercise from the
 words they have practised least; their answers count as practice of those words.
 
+**Flash cards.** Shared by everyone, by `topic` and `level`; students put their own trainings together from them under
+Flashcards. `GET /v1/flashcards/topics` shows what is there. Add up to 1000 at a time with
+`POST /v1/flashcards {"cards": [{"topic": "Travel", "level": "B1", "front": "boarding pass", "back": "karta pokładowa", "example": "Have your boarding pass ready."}]}`
+(`front` in English; separate equally good translations with `;`). Reuse existing topic names. Sending a card with the
+same topic and front updates it, so a corrected list can be sent again. Add cards only when the teacher asks: every
+student sees them.
+
 Fix a mistake in an exercise with `PATCH /v1/exercises/{id}` (`items` replaces all items; past attempts keep their
 copy).
 

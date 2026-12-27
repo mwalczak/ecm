@@ -1301,3 +1301,99 @@ async fn library(db: PgPool) {
     let (s, _) = app.get(&format!("/v1/exercises/{shared_id}"), &piotr).await;
     assert_eq!(s, StatusCode::OK);
 }
+
+#[sqlx::test]
+async fn flashcards_and_trainings(db: PgPool) {
+    let app = TestApp::new(db);
+    let teacher = app.teacher().await;
+    let (_, ola) = app.student(&teacher, "ola@example.com", json!({})).await;
+    let (_, piotr) = app.student(&teacher, "piotr@example.com", json!({})).await;
+    let card = |topic: &str, level: Value, front: &str, back: &str| json!({ "topic": topic, "level": level, "front": front, "back": back });
+
+    // Teachers add cards; an invalid one stops them all, and a repeat updates.
+    let cards = json!({ "cards": [
+        card("Travel", json!("A2"), "ticket", "bilet"),
+        card("Travel", json!("B1"), "boarding pass", "karta pokładowa"),
+        card("travel", json!("B1"), "delay", "opóźnienie"),
+        card("Work", Value::Null, "deadline", "termin"),
+    ] });
+    let (s, _) = app.post("/v1/flashcards", &ola, cards.clone()).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let bad =
+        json!({ "cards": [card("Travel", json!("A2"), "ticket", "bilet"), card("Travel", json!("A2"), "x", " ")] });
+    let (s, e) = app.post("/v1/flashcards", &teacher, bad).await;
+    assert_eq!((s, e["message"].as_str()), (StatusCode::BAD_REQUEST, Some("card 2: back is required")));
+    let (s, added) = app.post("/v1/flashcards", &teacher, cards).await;
+    assert_eq!((s, added), (StatusCode::OK, json!({ "created": 4, "updated": 0 })));
+    let again = json!({ "cards": [card("TRAVEL", json!("A2"), "Ticket", "bilet; mandat")] });
+    let (_, added) = app.post("/v1/flashcards", &teacher, again).await;
+    assert_eq!(added, json!({ "created": 0, "updated": 1 }));
+
+    // Everyone sees them, with their own progress only.
+    let (_, page) = app.get("/v1/flashcards?topic=travel&q=mandat", &ola).await;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    assert_eq!((page["items"][0]["topic"].as_str(), &page["items"][0]["stage"]), (Some("Travel"), &Value::Null));
+    let ticket = page["items"][0]["id"].as_str().unwrap().to_owned();
+    let review = format!("/v1/flashcards/{ticket}/reviews");
+    let (s, r) = app.post(&review, &ola, json!({ "remembered": false })).await;
+    assert_eq!((s, &r["stage"], &r["reviews"], &r["lapses"]), (StatusCode::OK, &json!(0), &json!(1), &json!(1)));
+    let (_, r) = app.post(&review, &ola, json!({ "remembered": true })).await;
+    assert_eq!((&r["stage"], &r["reviews"], &r["lapses"]), (&json!(1), &json!(2), &json!(1)));
+
+    let (_, topics) = app.get("/v1/flashcards/topics", &ola).await;
+    let row = |topic: &str, level: Value, n: [i64; 4]| json!({ "topic": topic, "level": level, "cards": n[0], "new": n[1], "due": n[2], "hard": n[3] });
+    assert_eq!(topics.as_array().unwrap().len(), 3);
+    assert_eq!(topics[0], row("Travel", json!("A2"), [1, 0, 0, 1]));
+    assert_eq!((&topics[1]["topic"], &topics[1]["cards"]), (&json!("Travel"), &json!(2)));
+    assert_eq!(topics[2], row("Work", Value::Null, [1, 1, 0, 0]));
+    let (_, topics) = app.get("/v1/flashcards/topics", &piotr).await;
+    assert_eq!(topics[0], row("Travel", json!("A2"), [1, 1, 0, 0]), "Ola's practice is hers");
+
+    // Drawing by topic, level and progress.
+    let draw = async |key: &str, settings: Value| {
+        let (s, d) = app.post("/v1/flashcards/draw", key, settings).await;
+        assert_eq!(s, StatusCode::OK, "{d}");
+        let mut fronts: Vec<String> =
+            d["cards"].as_array().unwrap().iter().map(|c| c["front"].as_str().unwrap().to_owned()).collect();
+        fronts.sort();
+        (fronts, d["others"].as_array().unwrap().len())
+    };
+    assert_eq!(draw(&ola, json!({})).await.0.len(), 4);
+    assert_eq!(draw(&ola, json!({ "topics": ["TRAVEL"], "levels": ["B1"] })).await.0, ["boarding pass", "delay"]);
+    assert_eq!(draw(&ola, json!({ "topics": ["Travel"], "cards": "new" })).await.0, ["boarding pass", "delay"]);
+    assert_eq!(draw(&ola, json!({ "cards": "hard" })).await.0, ["Ticket"]);
+    assert_eq!(draw(&ola, json!({ "cards": "due" })).await.0, [] as [&str; 0]);
+    sqlx::query("UPDATE flashcard_progress SET due_on = current_date").execute(&app.state.db).await.unwrap();
+    assert_eq!(draw(&ola, json!({ "cards": "due", "mode": "choose" })).await, (vec!["Ticket".to_owned()], 3));
+    assert_eq!(draw(&piotr, json!({ "cards": "due" })).await.0, [] as [&str; 0]);
+    let (s, _) = app.post("/v1/flashcards/draw", &ola, json!({ "count": 101 })).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Saved trainings are private; the same name replaces.
+    let save = |count: i64| json!({ "name": "Podróże", "settings": { "topics": ["Travel"], "count": count, "direction": "back", "mode": "type" } });
+    let (s, saved) = app.post("/v1/flashcards/trainings", &ola, save(5)).await;
+    assert_eq!(s, StatusCode::OK, "{saved}");
+    app.post("/v1/flashcards/trainings", &ola, save(7)).await;
+    let (_, mine) = app.get("/v1/flashcards/trainings", &ola).await;
+    assert_eq!(mine.as_array().unwrap().len(), 1);
+    assert_eq!(
+        mine[0]["settings"],
+        json!({ "topics": ["Travel"], "levels": [], "cards": "all", "count": 7, "direction": "back", "mode": "type" })
+    );
+    let path = format!("/v1/flashcards/trainings/{}", saved["id"].as_str().unwrap());
+    assert_eq!(app.get("/v1/flashcards/trainings", &piotr).await.1, json!([]));
+    assert_eq!(app.delete(&path, &piotr).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(app.delete(&path, &ola).await.0, StatusCode::NO_CONTENT);
+
+    // Teachers fix and delete cards; progress stays with a fixed card.
+    let path = format!("/v1/flashcards/{ticket}");
+    assert_eq!(app.patch(&path, &ola, json!({ "back": "x" })).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(app.patch(&path, &teacher, json!({ "front": "Delay" })).await.0, StatusCode::CONFLICT);
+    let (s, fixed) = app.patch(&path, &teacher, json!({ "front": "ticket", "level": null })).await;
+    assert_eq!((s, &fixed["front"], &fixed["level"]), (StatusCode::OK, &json!("ticket"), &Value::Null));
+    let (_, page) = app.get("/v1/flashcards?q=ticket", &ola).await;
+    assert_eq!(page["items"][0]["reviews"], 2);
+    assert_eq!(app.delete(&path, &ola).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(app.delete(&path, &teacher).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(app.post(&review, &ola, json!({ "remembered": true })).await.0, StatusCode::NOT_FOUND);
+}
