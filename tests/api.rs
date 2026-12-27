@@ -1310,11 +1310,11 @@ async fn flashcards_and_trainings(db: PgPool) {
     let (_, piotr) = app.student(&teacher, "piotr@example.com", json!({})).await;
     let card = |topic: &str, level: Value, front: &str, back: &str| json!({ "topic": topic, "level": level, "front": front, "back": back });
 
-    // The migrations bring 100 cards per level; the rest of the test uses its own.
+    // The migrations bring 200 cards per level; the rest of the test uses its own.
     let (_, topics) = app.get("/v1/flashcards/topics", &ola).await;
     let topics = topics.as_array().unwrap();
     assert_eq!(topics.len(), 60, "10 topics at 6 levels");
-    assert!(topics.iter().all(|t| t["cards"] == 10));
+    assert!(topics.iter().all(|t| t["cards"] == 20));
     sqlx::query("DELETE FROM flashcards").execute(&app.state.db).await.unwrap();
 
     // Teachers add cards; an invalid one stops them all, and a repeat updates.
