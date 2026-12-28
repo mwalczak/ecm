@@ -154,13 +154,18 @@ Verification must be on) and use its 16 letters, without spaces, as `SMTP_PASSWO
 
 ### Backups
 
-Every night at 4:00 (Warsaw) the CronJob `backup` copies the database to `/mnt/backup/ecm` on the
-server's second disk, a [restic](https://restic.net) repository, and checks it.
-It keeps 14 daily, 8 weekly, 12 monthly and 10 yearly copies.
+Every night at 4:00 (Warsaw) the CronJob `backup` copies the database to two
+[restic](https://restic.net) repositories and checks them:
 
-The copies are on another disk than the data, but in the same server: they help after a mistake, a bad update or a
-failure of the system disk, **not when the whole server is lost**. They don't hold the secrets, also not `KEY_SECRET`,
-which is only on the server: with another one, everyone resets their agent key.
+- `/mnt/backup/ecm` on the server's second disk, for mistakes, bad updates and a failure of the system disk,
+- `ecm` in the bucket `walczaki-backup` in Cloudflare R2, encrypted, for when the whole server is lost.
+
+Each keeps 14 daily, 8 weekly, 12 monthly and 10 yearly copies. The secrets are not in the
+copies, also not `KEY_SECRET`, which is only on the server: with another one, everyone resets their agent key.
+
+The keys to R2 and the password of the copies there are in the secret `backup-r2`, made by hand as described in
+[garden](https://github.com/mwalczak/garden#backups), here in the namespace `ecm`. **Without the password the copies in
+R2 can't be read.** Without the secret, only the copy on the server is made.
 
 The workflow **Backups** fails when the last good copy is over a day old, so GitHub sends an e-mail. Started by hand, it
 makes a copy right away.
@@ -184,6 +189,10 @@ kubectl -n ecm wait --for=condition=complete job/restore --timeout=1h
 kubectl -n ecm scale deployment/api --replicas=1
 kubectl -n ecm delete job before-restore restore
 ```
+
+To take the copy from R2, where the IDs differ, also add `-e 's/value: server/value: r2/'` to `sed` (and `-e` before the
+other expression). The job `before-restore` lists the copies of both. On a new server skip that job and take
+`latest`, before the first nightly copy.
 
 The database is replaced whole or not at all, and only while the API is stopped.
 
