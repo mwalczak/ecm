@@ -127,6 +127,157 @@ spec:
     - port: 80
       targetPort: 8080
 ---
+# Every night: a copy of the database in a restic repository on the server's second disk. See "Backups" in the README.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backup
+  namespace: ecm
+data:
+  backup.sh: |
+    set -eu
+    # Not encrypted: it lies next to the original data, and a password could only get lost.
+    restic() { command restic --insecure-no-password "$@"; }
+    # 10: there is no repository yet. Any other failure must not start a new one.
+    code=0; restic cat config >/dev/null || code=$?
+    case $code in
+      0) ;;
+      10) restic init ;;
+      *) exit $code ;;
+    esac
+    restic unlock # only locks left by a run that died
+    restic backup --host ecm /dump/ecm.dump
+    restic forget --host ecm --keep-daily 14 --keep-weekly 8 --keep-monthly 12 --keep-yearly 10 --prune
+    restic check
+    df -h /backups
+  restore-database.sh: |
+    set -eu
+    # Into a new database, which takes the old one's place only when it is complete. The rename fails, changing nothing,
+    # while the API is connected.
+    psql -q -d postgres -v ON_ERROR_STOP=1 -c 'DROP DATABASE IF EXISTS restored' -c 'CREATE DATABASE restored TEMPLATE template0'
+    pg_restore --exit-on-error -d restored /dump/ecm.dump
+    psql -q -d postgres -v ON_ERROR_STOP=1 \
+      -c 'BEGIN; ALTER DATABASE ecm RENAME TO replaced; ALTER DATABASE restored RENAME TO ecm; COMMIT' \
+      -c 'DROP DATABASE replaced'
+    echo 'Database restored'
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup
+  namespace: ecm
+spec:
+  schedule: '0 4 * * *' # after the backups of garden (3:30) and dobre-mleko (3:45)
+  timeZone: Europe/Warsaw
+  concurrencyPolicy: Forbid
+  # Still runs if the server was down at the time.
+  startingDeadlineSeconds: 43200
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 7200
+      template:
+        metadata:
+          labels: { app: backup }
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          initContainers:
+            - name: dump
+              image: postgres:17-alpine
+              command: [pg_dump, --format=custom, --compress=0, --file=/dump/ecm.dump] # restic compresses
+              env:
+                - { name: PGHOST, value: postgres }
+                - { name: PGUSER, value: ecm }
+                - { name: PGDATABASE, value: ecm }
+                - name: PGPASSWORD
+                  valueFrom: { secretKeyRef: { name: ecm, key: POSTGRES_PASSWORD } }
+              volumeMounts:
+                - { name: dump, mountPath: /dump }
+              resources:
+                limits: { memory: 128Mi }
+          containers:
+            - name: restic
+              image: restic/restic:0.20.0
+              command: [sh, /scripts/backup.sh]
+              env:
+                - { name: RESTIC_REPOSITORY, value: /backups }
+                - { name: RESTIC_CACHE_DIR, value: /tmp/cache }
+              volumeMounts:
+                - { name: scripts, mountPath: /scripts }
+                - { name: dump, mountPath: /dump }
+                - { name: tmp, mountPath: /tmp }
+                - { name: backups, mountPath: /backups }
+              resources:
+                requests: { cpu: 10m, memory: 64Mi }
+                limits: { memory: 512Mi }
+          volumes:
+            - name: scripts
+              configMap: { name: backup }
+            - name: dump
+              emptyDir: {}
+            - name: tmp
+              emptyDir: {}
+            # On the server's second disk. A plain directory, not a volume claim, so that deleting the namespace doesn't
+            # delete the copies. It must exist: without the disk the job fails, rather than fill the system disk.
+            - name: backups
+              hostPath: { path: /mnt/backup/ecm, type: Directory }
+---
+# Never runs by itself: the README says how to restore with it.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: restore
+  namespace: ecm
+spec:
+  schedule: '0 0 1 1 *'
+  suspend: true
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels: { app: restore }
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          initContainers:
+            - name: fetch
+              image: restic/restic:0.20.0
+              command: [restic, --insecure-no-password, restore, $(SNAPSHOT), --host, ecm, --target, /]
+              env:
+                - { name: SNAPSHOT, value: latest }
+                - { name: RESTIC_REPOSITORY, value: /backups }
+                - { name: RESTIC_CACHE_DIR, value: /tmp/cache }
+              volumeMounts:
+                - { name: dump, mountPath: /dump }
+                - { name: tmp, mountPath: /tmp }
+                - { name: backups, mountPath: /backups }
+          containers:
+            - name: database
+              image: postgres:17-alpine
+              command: [sh, /scripts/restore-database.sh]
+              env:
+                - { name: PGHOST, value: postgres }
+                - { name: PGUSER, value: ecm }
+                - { name: PGDATABASE, value: ecm }
+                - name: PGPASSWORD
+                  valueFrom: { secretKeyRef: { name: ecm, key: POSTGRES_PASSWORD } }
+              volumeMounts:
+                - { name: scripts, mountPath: /scripts }
+                - { name: dump, mountPath: /dump }
+          volumes:
+            - name: scripts
+              configMap: { name: backup }
+            - name: dump
+              emptyDir: {}
+            - name: tmp
+              emptyDir: {}
+            - name: backups
+              hostPath: { path: /mnt/backup/ecm, type: Directory }
+---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
