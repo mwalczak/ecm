@@ -124,7 +124,7 @@ Without SMTP, e-mails are only logged; their bodies (which can contain keys) app
 
 Pushes to `main` run CI. When CI passes, **Build and deploy** pushes the image to GHCR and applies `k8s.yaml` to k3s
 over SSH (namespace `ecm`: Postgres StatefulSet, API Deployment, Traefik Ingress with a cert-manager certificate).
-The API keeps nothing on disk, so deploys roll over without downtime. Back up the Postgres volume.
+The API keeps nothing on disk, so deploys roll over without downtime. See [Backups](#backups).
 
 Every Monday at 03:37 UTC the workflow also rebuilds `main` from scratch (newest base images, Alpine packages and
 Rust toolchain, no layer cache) and deploys it, so security fixes land without a code change. Images are tagged
@@ -151,6 +151,41 @@ Repository settings → Secrets and variables → Actions:
 
 For Gmail as the SMTP server, create an app password at https://myaccount.google.com/apppasswords (2-Step
 Verification must be on) and use its 16 letters, without spaces, as `SMTP_PASSWORD`.
+
+### Backups
+
+Every night at 4:00 (Warsaw) the CronJob `backup` copies the database to `/mnt/backup/ecm` on the
+server's second disk, a [restic](https://restic.net) repository, and checks it.
+It keeps 14 daily, 8 weekly, 12 monthly and 10 yearly copies.
+
+The copies are on another disk than the data, but in the same server: they help after a mistake, a bad update or a
+failure of the system disk, **not when the whole server is lost**. They don't hold the secrets, also not `KEY_SECRET`,
+which is only on the server: with another one, everyone resets their agent key.
+
+The workflow **Backups** fails when the last good copy is over a day old, so GitHub sends an e-mail. Started by hand, it
+makes a copy right away.
+
+The disk is mounted at `/mnt/backup` by its line in `/etc/fstab`, and shared with `garden` and `dobre-mleko`. When it isn't
+mounted, copies fail instead of filling the system disk. A new server needs such a disk and the directory
+`/mnt/backup/ecm` (`sudo mkdir`) before its first copy.
+
+To restore, on the server:
+
+```sh
+kubectl -n ecm create job --from=cronjob/backup before-restore     # keep the present state too
+kubectl -n ecm wait --for=condition=complete job/before-restore --timeout=1h
+kubectl -n ecm logs job/before-restore                             # lists the copies: pick an ID
+
+kubectl -n ecm scale deployment/api --replicas=0
+kubectl -n ecm wait --for=delete pod -l app=api
+kubectl -n ecm create job --from=cronjob/restore restore --dry-run=client -o yaml |
+  sed 's/value: latest/value: 1a2b3c4d/' | kubectl apply -f -         # the ID; `latest` would be the copy just made
+kubectl -n ecm wait --for=condition=complete job/restore --timeout=1h
+kubectl -n ecm scale deployment/api --replicas=1
+kubectl -n ecm delete job before-restore restore
+```
+
+The database is replaced whole or not at all, and only while the API is stopped.
 
 ### Sign-in with Google
 
