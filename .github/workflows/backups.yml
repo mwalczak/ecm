@@ -37,7 +37,7 @@ jobs:
               case "$status" in *Complete* | *Failed*) break ;; esac
               sleep 5
             done
-            kubectl -n ecm logs -l job-name="$JOB" --all-containers --prefix --tail=100
+            kubectl -n ecm logs -l job-name="$JOB" --all-containers --prefix --tail=300
             case "$status" in *Complete*) ;; *) echo "::error::The copy was not made"; exit 1 ;; esac
           EOF
 
